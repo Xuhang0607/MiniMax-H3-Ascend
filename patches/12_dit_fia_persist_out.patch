@@ -1,0 +1,110 @@
+--- a/comfy/ldm/minimax/model.py
++++ b/comfy/ldm/minimax/model.py
+@@ -70,6 +70,9 @@
+ _H3_FIA_LAYOUT_ATEXIT_REG = False
+ _H3_ROPE_PAD128_STATS = {"hits": 0, "perm_layers": 0}
+ _H3_ROPE_PAD128_ATEXIT_REG = False
++_H3_FIA_PERSIST_OUT_CACHE = {}
++_H3_FIA_PERSIST_OUT_STATS = {"allocs": 0, "hits": 0}
++_H3_FIA_PERSIST_OUT_ATEXIT_REG = False
+ 
+ 
+ def _h3_pfa_op():
+@@ -112,6 +115,14 @@
+     ), flush=True)
+ 
+ 
++def _h3_fia_persist_out_summary():
++    print("[H3_DIT_FIA_PERSIST_OUT] summary: enabled=%s allocs=%d hits=%d" % (
++        os.environ.get("H3_DIT_FIA_PERSIST_OUT", "0"),
++        _H3_FIA_PERSIST_OUT_STATS["allocs"],
++        _H3_FIA_PERSIST_OUT_STATS["hits"],
++    ), flush=True)
++
++
+ def _h3_rope_pad128_cos_sin(cos, sin):
+     cos_b = cos.transpose(1, 2)
+     sin_b = sin.transpose(1, 2)
+@@ -173,18 +184,59 @@
+ 
+ def h3_fia_attn_bnsd(qc, kc, vc, s, h, d, out_layout="bnsd_v3"):
+     """q/k/v already contiguous [1, h, s, d] (BNSD) -> [s, h*d] via FIA. Zero-copy entry."""
++    global _H3_FIA_PERSIST_OUT_ATEXIT_REG
+     ilayout = "BNSD_BSND" if out_layout == "bnsd_bsnd" else "BNSD"
+-    out = _h3_fia_op()(
+-        qc, kc, vc,
+-        num_heads=h,
+-        scale=d ** -0.5,
+-        pre_tokens=2147483647,
+-        next_tokens=2147483647,
+-        input_layout=ilayout,
+-        num_key_value_heads=0,
+-        sparse_mode=0,
+-        softmax_lse_flag=False,
+-    )[0]
++    fia_op = _h3_fia_op()
++    if (
++        os.environ.get("H3_DIT_FIA_PERSIST_OUT", "0") == "1"
++        and not torch.is_grad_enabled()
++        and torch_npu is not None
++        and qc.device.type == "npu"
++    ):
++        if not _H3_FIA_PERSIST_OUT_ATEXIT_REG:
++            _H3_FIA_PERSIST_OUT_ATEXIT_REG = True
++            import atexit
++            atexit.register(_h3_fia_persist_out_summary)
++        out_shape = (qc.shape[0], s, h, d) if ilayout == "BNSD_BSND" else tuple(qc.shape)
++        ds_key = (qc.device, int(torch.npu.current_stream(qc.device).npu_stream))
++        spec = (qc.dtype, out_shape)
++        entry = _H3_FIA_PERSIST_OUT_CACHE.get(ds_key)
++        if entry is None or entry[0] != spec:
++            if entry is not None:
++                _H3_FIA_PERSIST_OUT_CACHE.pop(ds_key, None)
++                del entry
++            out_buf = torch.empty(out_shape, dtype=qc.dtype, device=qc.device)
++            lse_buf = torch.empty((0,), dtype=torch.float32, device=qc.device)
++            _H3_FIA_PERSIST_OUT_CACHE[ds_key] = (spec, out_buf, lse_buf)
++            _H3_FIA_PERSIST_OUT_STATS["allocs"] += 1
++        else:
++            out_buf, lse_buf = entry[1], entry[2]
++            _H3_FIA_PERSIST_OUT_STATS["hits"] += 1
++        fia_op.out(
++            qc, kc, vc,
++            num_heads=h,
++            scale=d ** -0.5,
++            pre_tokens=2147483647,
++            next_tokens=2147483647,
++            input_layout=ilayout,
++            num_key_value_heads=0,
++            sparse_mode=0,
++            softmax_lse_flag=False,
++            out=[out_buf, lse_buf],
++        )
++        out = out_buf
++    else:
++        out = fia_op(
++            qc, kc, vc,
++            num_heads=h,
++            scale=d ** -0.5,
++            pre_tokens=2147483647,
++            next_tokens=2147483647,
++            input_layout=ilayout,
++            num_key_value_heads=0,
++            sparse_mode=0,
++            softmax_lse_flag=False,
++        )[0]
+     if ilayout == "BNSD_BSND":
+         return out.reshape(s, h * d)
+     return out.squeeze(0).transpose(0, 1).reshape(s, h * d)
+@@ -1107,6 +1159,11 @@
+                 _H3_ROPE_PAD128_STATS["hits"],
+                 _H3_ROPE_PAD128_STATS["perm_layers"],
+             ), flush=True)
++        if os.environ.get("H3_DIT_FIA_PERSIST_OUT", "0") == "1":
++            print("[H3_DIT_FIA_PERSIST_OUT] allocs=%d hits=%d" % (
++                _H3_FIA_PERSIST_OUT_STATS["allocs"],
++                _H3_FIA_PERSIST_OUT_STATS["hits"],
++            ), flush=True)
+ 
+         if sp_context is not None:
+             h, = sp_context["coordinator"].exchange(rank, (h,), (0,))

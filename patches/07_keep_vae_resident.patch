@@ -1,0 +1,66 @@
+--- a/comfy/samplers.py
++++ b/comfy/samplers.py
+@@ -13,6 +13,7 @@
+ import collections
+ import math
+ import logging
++import os
+ import threading
+ import comfy.sampler_helpers
+ import comfy.model_patcher
+@@ -1276,9 +1277,52 @@
+             "pipeline_offload_before_sampling", ()
+         )
+         if offload_before_sampling:
+-            comfy.multigpu.offload_components(
+-                *offload_before_sampling, all_devices=True, empty_cache=True
+-            )
++            keep_vae_mode = os.environ.get("H3_KEEP_VAE_RESIDENT", "0").strip().lower()
++            if keep_vae_mode in ("audio", "all"):
++                skip_names = (
++                    {"MiniMaxH3AudioVAE"}
++                    if keep_vae_mode == "audio"
++                    else {"MiniMaxH3AudioVAE", "MiniMaxH3VideoVAE"}
++                )
++                kept = []
++                filtered = []
++                for comp in offload_before_sampling:
++                    patcher = getattr(comp, "patcher", comp)
++                    model_obj = getattr(patcher, "model", None)
++                    cls_name = type(model_obj).__name__
++                    if cls_name in skip_names:
++                        loaded_fn = getattr(patcher, "loaded_size", None)
++                        loaded_mb = (loaded_fn() / (1024.0 * 1024.0)) if callable(loaded_fn) else 0.0
++                        kept.append(f"{cls_name}({loaded_mb:.2f}MiB)")
++                    else:
++                        filtered.append(comp)
++                if kept:
++                    logging.info(
++                        "[H3_KEEP_VAE_RESIDENT] mode=%s skipped=%s",
++                        keep_vae_mode,
++                        ",".join(kept),
++                    )
++                offload_before_sampling = tuple(filtered)
++                if offload_before_sampling:
++                    loaded_uuids = {
++                        lm.model.clone_base_uuid
++                        for lm in comfy.model_management.current_loaded_models
++                        if lm.model is not None
++                    }
++                    has_resident = any(
++                        getattr(pt, "clone_base_uuid", None) in loaded_uuids
++                        for pt in comfy.multigpu.component_patchers(*offload_before_sampling)
++                    )
++                    if not has_resident:
++                        logging.info(
++                            "[H3_KEEP_VAE_RESIDENT] mode=%s skipped_empty_offload=1",
++                            keep_vae_mode,
++                        )
++                        offload_before_sampling = ()
++            if offload_before_sampling:
++                comfy.multigpu.offload_components(
++                    *offload_before_sampling, all_devices=True, empty_cache=True
++                )
+         self.inner_model, self.conds, self.loaded_models = comfy.sampler_helpers.prepare_sampling(self.model_patcher, noise.shape, self.conds, self.model_options)
+         device = self.model_patcher.load_device
+ 

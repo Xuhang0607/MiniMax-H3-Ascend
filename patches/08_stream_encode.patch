@@ -1,0 +1,406 @@
+--- a/comfy/ldm/minimax/vae.py
++++ b/comfy/ldm/minimax/vae.py
+@@ -710,7 +710,7 @@
+             chunks.append(z[:, :, start:stop, :, :])
+         return chunks
+ 
+-    def merge_decode_temporal(self, decoded_chunks, output_buffer):
++    def merge_decode_temporal(self, decoded_chunks, output_buffer, on_frames_ready=None):
+         """Merge raw temporal decoder chunks into a finalized output buffer."""
+         chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
+         split_count = int(self.token_drop > 0) + 1
+@@ -722,8 +722,11 @@
+             part = self._finalize_pixels(part)
+             copy_frames = min(part.shape[2], max(0, output_buffer.shape[2] - write_pos))
+             if copy_frames > 0:
+-                output_buffer[:, :, write_pos:write_pos + copy_frames].copy_(part[:, :, :copy_frames])
++                start_pos = write_pos
++                output_buffer[:, :, start_pos:start_pos + copy_frames].copy_(part[:, :, :copy_frames])
+                 write_pos += copy_frames
++                if on_frames_ready is not None:
++                    on_frames_ready(output_buffer, start_pos, start_pos + copy_frames)
+ 
+         for clip_dec in decoded_chunks:
+             for j in range(split_count):
+@@ -743,14 +746,18 @@
+             write_part(dec_overlap)
+         return output_buffer
+ 
+-    def decode_temporal(self, z, output_buffer=None):
++    def decode_temporal(self, z, output_buffer=None, on_frames_ready=None):
+         if output_buffer is None:
+             # finalized chunks stream out of VRAM so the full video never sits on the GPU
+             output_buffer = torch.empty(self.decode_output_shape(z.shape), dtype=torch.float32,
+                                         device=comfy.model_management.intermediate_device())
+ 
+         chunks = self.prepare_decode_temporal(z)
+-        return self.merge_decode_temporal((self._adaptive_decode(chunk) for chunk in chunks), output_buffer)
++        return self.merge_decode_temporal(
++            (self._adaptive_decode(chunk) for chunk in chunks),
++            output_buffer,
++            on_frames_ready=on_frames_ready,
++        )
+ 
+ 
+     def encode(self, x, device=None):
+@@ -779,7 +786,7 @@
+     def decode_tiled(self, z, **kwargs):
+         return self.decode(z)
+ 
+-    def decode(self, z, output_buffer=None):
++    def decode(self, z, output_buffer=None, on_frames_ready=None):
+         # z: [B, 24, T_lat, H_lat, W_lat] normalized latents -> float32 pixels [B, 3, T, H, W] in [0, 1]
+         h0, f0 = _PFA_STATS[0], _PFA_STATS[1]
+         try:
+@@ -793,7 +800,7 @@
+                     return dec
+                 output_buffer.copy_(dec)
+                 return output_buffer
+-            return self.decode_temporal(z, output_buffer)
++            return self.decode_temporal(z, output_buffer, on_frames_ready=on_frames_ready)
+         finally:
+             dh = _PFA_STATS[0] - h0
+             df = _PFA_STATS[1] - f0
+--- a/comfy_extras/nodes_minimax_h3.py
++++ b/comfy_extras/nodes_minimax_h3.py
+@@ -361,9 +361,41 @@
+             else:
+                 comfy.model_management.unload_model_and_clones(model, all_devices=True)
+                 comfy.model_management.soft_empty_cache()
+-            images = vae.decode(latent)
++            stream_enc = None
++            vae_options = {}
++            if (
++                _os.environ.get("H3_STREAM_ENCODE", "0") == "1"
++                and len(devices) == 1
++                and latent.shape[0] == 1
++                and latent.shape[2] > 1
++                and vae.first_stage_model.__class__.__name__ == "MiniMaxH3VideoVAE"
++            ):
++                from fractions import Fraction
++                from comfy_api.latest._input_impl.video_types import StreamH264Encoder
++                out_shape = vae.first_stage_model.decode_output_shape(latent.shape)
++                fps_val = float(_os.environ.get("H3_STREAM_ENCODE_FPS", "24") or 24)
++                stream_enc = StreamH264Encoder(
++                    fps=Fraction(round(fps_val * 1000), 1000),
++                    width=out_shape[4],
++                    height=out_shape[3],
++                    total_frames=out_shape[2],
++                    codec="h264",
++                    pix_fmt="yuv420p",
++                    options={},
++                )
++                vae_options["on_frames_ready"] = stream_enc.submit_chunk
++            try:
++                images = vae.decode(latent, vae_options=vae_options)
++                if stream_enc is not None:
++                    stream_enc.finish()
++            except BaseException:
++                if stream_enc is not None:
++                    stream_enc.abort()
++                raise
+             if images.ndim == 5:
+                 images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
++            if stream_enc is not None:
++                images._h3_stream_encode = stream_enc
+             return io.NodeOutput(images)
+ 
+         vae_model = vae.first_stage_model
+--- a/comfy_api/latest/_input_impl/video_types.py
++++ b/comfy_api/latest/_input_impl/video_types.py
+@@ -11,6 +11,8 @@
+ import numpy as np
+ import math
+ import os
++import queue
++import threading
+ import time
+ import torch
+ from .._util import VideoContainer, VideoCodec, VideoComponents
+@@ -859,6 +861,149 @@
+         logging.debug("bulk frame conversion unavailable, using the per-frame path", exc_info=True)
+         return None
+ 
++
++class StreamH264Encoder:
++    """Background H.264 encoder fed by finalized VAE temporal chunks."""
++
++    def __init__(
++        self,
++        fps: Fraction,
++        width: int,
++        height: int,
++        total_frames: int,
++        codec: str = "h264",
++        pix_fmt: str = "yuv420p",
++        options: Optional[dict] = None,
++    ):
++        self.fps = fps
++        self.width = int(width)
++        self.height = int(height)
++        self.total_frames = int(total_frames)
++        self.codec = codec
++        self.pix_fmt = pix_fmt
++        self.options = dict(options) if options else {}
++
++        self._queue: queue.Queue = queue.Queue()
++        self._stop_event = threading.Event()
++        self._mem_buf: Optional[io.BytesIO] = None
++        self._mem_container = None
++        self._video_stream = None
++        self.extradata: Optional[bytes] = None
++        self.packets: list = []
++        self.chunks_count: int = 0
++        self.encoded_frames: int = 0
++        self.error: Optional[BaseException] = None
++        self.closed: bool = False
++        self._lock = threading.Lock()
++
++        self._thread = threading.Thread(target=self._run, name="h3-stream-h264", daemon=True)
++        self._thread.start()
++
++    def _run(self):
++        try:
++            self._mem_buf = io.BytesIO()
++            self._mem_container = av.open(self._mem_buf, mode="w", format="mp4")
++            vs = self._mem_container.add_stream(self.codec, rate=self.fps)
++            vs.width = self.width
++            vs.height = self.height
++            vs.pix_fmt = self.pix_fmt
++            if self.options:
++                vs.options = dict(self.options)
++            self._video_stream = vs
++
++            while not self._stop_event.is_set():
++                item = self._queue.get()
++                if item is None:
++                    break
++                buf, start_pos, end_pos = item
++                # buf is [1, C, T, H, W] float32 on CPU; match _bulk_u8_frames arithmetic exactly
++                cf = buf[0, :3, start_pos:end_pos, :, :]
++                u8_cf = (cf * 255).clamp_(0, 255).byte()
++                chunk_u8 = u8_cf.permute(1, 2, 3, 0).contiguous().numpy()
++                self.chunks_count += 1
++                for i in range(chunk_u8.shape[0]):
++                    if self._stop_event.is_set():
++                        return
++                    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(chunk_u8[i]), format="rgb24")
++                    frame = frame.reformat(format=self.pix_fmt)
++                    self.packets.extend(vs.encode(frame))
++                    self.encoded_frames += 1
++
++            if not self._stop_event.is_set():
++                self.packets.extend(vs.encode(None))
++                self.extradata = vs.codec_context.extradata
++        except BaseException as exc:
++            self.error = exc
++
++    def submit_chunk(self, output_buffer, start_pos: int, end_pos: int):
++        if not self._stop_event.is_set() and self.error is None:
++            self._queue.put((output_buffer, int(start_pos), int(end_pos)))
++
++    def finish(self):
++        self._queue.put(None)
++
++    def matches(
++        self,
++        fps: Fraction,
++        width: int,
++        height: int,
++        codec: str,
++        pix_fmt: str,
++        options: dict,
++        total_frames: int,
++    ) -> bool:
++        return (
++            not self.closed
++            and not self._stop_event.is_set()
++            and self.error is None
++            and self.fps == fps
++            and self.width == int(width)
++            and self.height == int(height)
++            and self.codec == codec
++            and self.pix_fmt == pix_fmt
++            and self.options == (options or {})
++            and self.total_frames == int(total_frames)
++        )
++
++    def join_and_take(self) -> tuple[Optional[bytes], list, int, int, float]:
++        t0 = time.perf_counter()
++        self._thread.join()
++        wait_ms = (time.perf_counter() - t0) * 1000.0
++        if self.error is not None:
++            raise self.error
++        if self.encoded_frames != self.total_frames:
++            raise RuntimeError(f"StreamH264Encoder frame mismatch: {self.encoded_frames} != {self.total_frames}")
++        return self.extradata, list(self.packets), self.chunks_count, self.encoded_frames, wait_ms
++
++    def abort(self):
++        with self._lock:
++            if self.closed:
++                return
++            self.closed = True
++        self._stop_event.set()
++        self._queue.put(None)
++        if self._thread.is_alive() and threading.current_thread() is not self._thread:
++            self._thread.join(timeout=5.0)
++        self.packets.clear()
++        if self._mem_container is not None:
++            try:
++                self._mem_container.close()
++            except Exception:
++                pass
++            self._mem_container = None
++        if self._mem_buf is not None:
++            try:
++                self._mem_buf.close()
++            except Exception:
++                pass
++            self._mem_buf = None
++
++    def __del__(self):
++        try:
++            self.abort()
++        except Exception:
++            pass
++
+ class VideoFromComponents(VideoInput):
+     """
+     Class representing video input from tensors.
+@@ -894,6 +1039,19 @@
+         if bit_depth is None:
+             bit_depth = self.__bit_depth
+         is_10bit = bit_depth >= 10
++        stream_enc = getattr(self.__components.images, "_h3_stream_encode", None)
++        if stream_enc is not None:
++            try:
++                delattr(self.__components.images, "_h3_stream_encode")
++            except Exception:
++                pass
++        used_stream = False
++        fallback_reason = None
++        n_chunks = 0
++        n_frames = 0
++        wait_tail_ms = 0.0
++        aac_ms = 0.0
++        t_mux0 = 0.0
+         with av.open(path, **open_kwargs) as output:
+             # Add metadata before writing any streams
+             if metadata is not None:
+@@ -907,8 +1065,9 @@
+             video_stream.width = self.__components.images.shape[2]
+             video_stream.height = self.__components.images.shape[1]
+             video_stream.pix_fmt = pix_fmt
++            options = {"crf": str(crf)} if crf is not None else {}
+             if crf is not None:
+-                video_stream.options = {"crf": str(crf)}
++                video_stream.options = options
+ 
+             # Create an audio stream
+             audio_sample_rate = 1
+@@ -920,34 +1079,79 @@
+                 layout = {1: 'mono', 2: 'stereo', 6: '5.1'}.get(waveform.shape[0], 'stereo')
+                 audio_stream = output.add_stream('aac', rate=audio_sample_rate, layout=layout)
+ 
+-            # Encode video
+-            bulk_u8 = _bulk_u8_frames(self.__components.images) if not is_10bit else None
+-            for i, frame in enumerate(self.__components.images):
+-                if is_10bit:
+-                    # 16-bit RGB keeps float precision through the conversion to 10-bit YUV.
+-                    img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)  # shape: (H, W, 3)
+-                    frame = av.VideoFrame.from_ndarray(img, format="rgb48le")
+-                elif bulk_u8 is not None:
+-                    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(bulk_u8[i]), format='rgb24')
+-                else:
+-                    img = (frame * 255).clamp(0, 255).byte().cpu().numpy() # shape: (H, W, 3)
+-                    frame = av.VideoFrame.from_ndarray(img, format='rgb24')
+-                frame = frame.reformat(format=pix_fmt)
+-                packet = video_stream.encode(frame)
+-                output.mux(packet)
++            if stream_enc is not None:
++                try:
++                    if not stream_enc.matches(
++                        fps=frame_rate,
++                        width=video_stream.width,
++                        height=video_stream.height,
++                        codec="h264",
++                        pix_fmt=pix_fmt,
++                        options=options,
++                        total_frames=self.__components.images.shape[0],
++                    ):
++                        fallback_reason = "param_mismatch"
++                    else:
++                        t_aac0 = time.perf_counter()
++                        audio_pkts = []
++                        if audio_stream and self.__components.audio:
++                            aframe = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
++                            aframe.sample_rate = audio_sample_rate
++                            aframe.pts = 0
++                            audio_pkts.extend(audio_stream.encode(aframe))
++                            audio_pkts.extend(audio_stream.encode(None))
++                        aac_ms = (time.perf_counter() - t_aac0) * 1000.0
++
++                        extradata, v_pkts, n_chunks, n_frames, wait_tail_ms = stream_enc.join_and_take()
++                        t_mux0 = time.perf_counter()
++                        if extradata is not None:
++                            video_stream.codec_context.extradata = extradata
++                        for pkt in v_pkts:
++                            pkt.stream = video_stream
++                            output.mux(pkt)
++                        for pkt in audio_pkts:
++                            output.mux(pkt)
++                        used_stream = True
++                except Exception as exc:
++                    fallback_reason = f"exception:{exc}"
++                finally:
++                    stream_enc.abort()
++
++            if not used_stream:
++                # Encode video (synchronous fallback / default path)
++                bulk_u8 = _bulk_u8_frames(self.__components.images) if not is_10bit else None
++                for i, frame in enumerate(self.__components.images):
++                    if is_10bit:
++                        # 16-bit RGB keeps float precision through the conversion to 10-bit YUV.
++                        img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)  # shape: (H, W, 3)
++                        frame = av.VideoFrame.from_ndarray(img, format="rgb48le")
++                    elif bulk_u8 is not None:
++                        frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(bulk_u8[i]), format='rgb24')
++                    else:
++                        img = (frame * 255).clamp(0, 255).byte().cpu().numpy() # shape: (H, W, 3)
++                        frame = av.VideoFrame.from_ndarray(img, format='rgb24')
++                    frame = frame.reformat(format=pix_fmt)
++                    packet = video_stream.encode(frame)
++                    output.mux(packet)
+ 
+-            # Flush video
+-            packet = video_stream.encode(None)
+-            output.mux(packet)
+-
+-            if audio_stream and self.__components.audio:
+-                frame = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
+-                frame.sample_rate = audio_sample_rate
+-                frame.pts = 0
+-                output.mux(audio_stream.encode(frame))
++                # Flush video
++                packet = video_stream.encode(None)
++                output.mux(packet)
+ 
+-                # Flush encoder
+-                output.mux(audio_stream.encode(None))
++                if audio_stream and self.__components.audio:
++                    frame = av.AudioFrame.from_ndarray(waveform.float().cpu().contiguous().numpy(), format='fltp', layout=layout)
++                    frame.sample_rate = audio_sample_rate
++                    frame.pts = 0
++                    output.mux(audio_stream.encode(frame))
++
++                    # Flush encoder
++                    output.mux(audio_stream.encode(None))
++
++        if used_stream:
++            mux_close_ms = (time.perf_counter() - t_mux0) * 1000.0
++            print(f"[H3_STREAM_ENCODE] chunks={n_chunks} frames={n_frames} fallback=0 wait_tail_ms={wait_tail_ms:.2f} aac_ms={aac_ms:.2f} mux_close_ms={mux_close_ms:.2f}", flush=True)
++        elif stream_enc is not None:
++            print(f"[H3_STREAM_ENCODE] chunks=0 frames={self.__components.images.shape[0]} fallback=1 reason={fallback_reason}", flush=True)
+ 
+     def as_trimmed(
+         self,
