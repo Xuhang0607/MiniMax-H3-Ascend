@@ -42,25 +42,28 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
 
 ---
 
-## 2. 工程优化架构拆解（`Before → After`）
+## 2. 工程优化架构全量拆解（`Before → After` 全部改动）
 
-所有优化均通过环境变量隔离控制（完整生效参数见 [configs/optimized.env](configs/optimized.env)），源码默认保持原生 `tile_size=256` 基线行为，零改源码即可做 A/B 对照与秒级回滚：
+从原生未修改上游基线（`63.85–64.12 s/条`）到最终封板版本（`25.73 s/条`）的**全部改动**（8 个文件累计 `+1,670` 行）已完整合并至 [src/](src/) 与 [patches/](patches/)，全部开关均由环境变量控制（见 [configs/optimized.env](configs/optimized.env)），源码默认保持原生 `tile_size=256`：
 
-1. **DiT 量化计算与融合注意力（`model.py`、`ops.py`）**：
-   - 启用 INT8 动态量化（`H3_INT8_DQ=1`）与 DiT 主干 W8A8 NZ 格式权重（`H3_W8A8_NZ=1`）。
-   - DiT 层启用 BF16 `torch_npu.npu_fused_infer_attention_score`（`H3_DIT_FIA=dit_only`，避开 2 层 RefinerBlock 保护音频质量），配合 `bnsd_v3` 布局（`H3_DIT_FIA_LAYOUT=bnsd_v3`）与 RoPE head-dim 128 对齐补齐（`H3_DIT_ROPE_PAD128=1`）。
+1. **DiT NPU 算子融合、INT8 量化与融合注意力（`model.py`、`ops.py`）**：
+   - **昇腾 NPU 基础融合算子（源码默认开启）**：用 `torch_npu.npu_rms_norm`、`torch_npu.npu_swiglu`（`_NpuFusedActivations`）、`torch_npu.npu_rotary_mul`（RoPE）和 `torch_npu.npu_prompt_flash_attention`（`H3_PFA=1` 回退路径）替换原生未融合 PyTorch 算子。
+   - **W8A8 INT8 动态量化与 NZ 权重重排**：开启 `torch_npu.npu_dynamic_quant` + `QuantBatchMatmulV3`（`H3_INT8_DQ=1`），并通过 `torch_npu.npu_format_cast` 将 DiT 主干线性层权重转换为昇腾 NZ 格式（`H3_W8A8_NZ=1`）。
+   - **DiT 专属 BF16 FIA 与 RoPE 对齐**：将 DiT 注意力升级为 BF16 `torch_npu.npu_fused_infer_attention_score`（`H3_DIT_FIA=dit_only`，避开 2 层 RefinerBlock 保护音质），叠加 `bnsd_v3` 布局（`H3_DIT_FIA_LAYOUT=bnsd_v3`）与 RoPE head-dim 128 对齐补齐（`H3_DIT_ROPE_PAD128=1`）。
 2. **尾延迟根因排查与治理（`model.py`）**：
    - 慢步遥测证实：NPU 1 偶发慢轮表现为 FIA 外部数据搬入耗时拉长（`27.28 → 46.00 ms`），Cube/Vector 计算核时持平，224 个采样点全部维持 `1650 MHz / reason=0`——据此**排除早期板级功耗墙节流假设**。
    - 跨请求常驻复用约 `205 MiB` 的 FIA `.out()` 输出缓冲（`H3_DIT_FIA_PERSIST_OUT=1`），消除 `empty_cache()` 引起的缓冲抖动，将 NPU 1 热极差从 `1.14 s` 收敛至 **`0.11 s`**，达成 **`0/120` 慢步**且音画逐字节无损。*（`empty_cache()` 释放物理段后的物理页 / HBM Bank 重映射作为工作假设单列，驱动层尚无直接探针实证。）*
-3. **Video VAE FP16 PFA 与原生 `tile=256` 合批解码（`vae.py`）**：
-   - 严格保持原生洁净 `tile_size=256`（`H3_VVAE_TILE_SIZE=256`），确保 `ViT3DDecoder` 3D RoPE 始终处于训练分布内、零 16 px 周期网格伪影。
-   - 开启 FP16 PFA（`H3_VVAE_PFA_FP16=1`），将解码最小重叠由 `64` 缩窄至 `32 px`（`864×480` 空间分块从 `5×3=15` 块降至 `4×2=8` 块），叠加 `tile_batch=2`（`H3_VVAE_TILE_BATCH=2`，`48 tiles → 24 batches`），将 Video VAE 解码从 **`18.64 s` 压降至 `4.17 s`**。
+3. **Video VAE NPU 算子融合、FP16 PFA 与原生 `tile=256` 合批解码（`vae.py`）**：
+   - **36 层 ViT NPU 基础融合算子（源码默认开启）**：将 `ViT3DDecoder` 中的 RMSNorm、SwiGLU 与 split-half 3D RoPE 全部替换为 `torch_npu.npu_rms_norm`（`H3_VAE_RMS`）、`torch_npu.npu_swiglu`（`H3_VAE_SWIGLU`）与 `torch_npu.npu_rotary_mul`（`H3_VAE_ROPE`）。
+   - **FP16 PFA 与原生 `tile=256` 合批解码**：严格保持原生洁净 `tile_size=256`（`H3_VVAE_TILE_SIZE=256`）确保 3D RoPE 处于训练分布内、零 16 px 网格伪影；开启 FP16 PFA（`H3_VVAE_PFA_FP16=1`），将解码最小重叠由 `64` 缩窄至 `32 px`（`864×480` 空间分块从 `5×3=15` 块降至 `4×2=8` 块），叠加 `tile_batch=2`（`H3_VVAE_TILE_BATCH=2`，`48 tiles → 24 batches`），将 Video VAE 解码从 **`18.64 s` 压降至 `4.17 s`**。
 4. **Audio VAE 零损多相分解加速（`audio_vae.py`）**：
    - 将 AudioVAE 全部 127 次 `UpSample1d` 与 7 次 `BigVGAN` `ConvTranspose1d` 精确多相分解为常规 `groups=C` `conv1d`（`H3_AVAE_POLYPHASE=1`），纯 Python 属性 `_h3_poly_cache` 以 `(device, data_ptr, _version)` 为键保存单份缓存，并在 `_apply()` 中随卸载自动清理。
    - 节点 `121`（Audio VAE）由 **`1.10 s` 压降至 `0.30 s`（`-73.1%`，单模块 `9.39×`）**，8 卡实测 **`48/48` H.264 裸流与 WAV PCM MD5 100% 逐字节零损一致**（CPU/NPU 单测 `max_err = 0.000e+00 / raw_f32_eq = True`）。
 5. **模型 + 双 VAE 显存常驻与流式 MP4 封装（`samplers.py`、`nodes_minimax_h3.py`、`video_types.py`）**：
    - DiT 与 Video/Audio 双 VAE 常驻 HBM（`H3_KEEP_MODEL=1`、`H3_KEEP_VAE_RESIDENT=all`、`PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`），热态服务端 `offload = 0.000 s`，8 卡 Peak HBM 净降 **`~1.3 GiB`**（`31,707 → 30,354–30,401 MiB`）。
-   - 连续 uint8 排布（`H3_ENCODE_CONTIG_U8=1`）叠加流式编码（`H3_STREAM_ENCODE=1`）将 `x264` 与 Video VAE 重叠，`T_encode` 从 **`2.39 s` 降至 `0.43–0.49 s`**。
+   - 连续 uint8 排布（`H3_ENCODE_CONTIG_U8=1`）、批量帧转换（`_bulk_u8_frames`）叠加流式 MP4 编码（`StreamH264Encoder`、`H3_STREAM_ENCODE=1`）将 `x264` 与 Video VAE 重叠，`T_encode` 从 **`2.39 s` 降至 `0.43–0.49 s`**。
+6. **可选设备侧逐拍计时与 NPU Profiler 埋点（`custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py`）**：
+   - 提供不影响采样数学逻辑的设备侧逐拍事件计时（`H3_DEVICE_STEPS`）与 `torch_npu.profiler` 抓包开关（`H3_PROFILE_DIR`，默认关闭）。
 
 ---
 
@@ -68,16 +71,16 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
 
 本仓库同时提供**完整可直接覆盖的优化后源码（[src/](src/)）**与**基于干净上游 ComfyUI 的统一 `Before → After` 补丁集（[patches/](patches/)，标准 `git apply -p1`，已验证 `0-fuzz / 0-reject`）**：
 
-| 顺序 | 统一补丁（`Before → After`） | 完整源码（`src/`） | 负责模块 |
+| 顺序 | 统一补丁（`Before → After`） | 完整源码（`src/`） | 包含的全部改动 |
 |---:|---|---|---|
-| 1 | [01_dit_model_opt.patch](patches/01_dit_model_opt.patch) | `comfy/ldm/minimax/model.py` | DiT BF16 FIA（`dit_only`, `bnsd_v3`）、RoPE PAD128、常驻 `.out()` 缓冲 |
-| 2 | [02_vvae_opt.patch](patches/02_vvae_opt.patch) | `comfy/ldm/minimax/vae.py` | Video VAE FP16 PFA、原生 `tile=256 / ov=32 / B=2`、流式解码输出 |
-| 3 | [03_avae_polyphase.patch](patches/03_avae_polyphase.patch) | `comfy/ldm/minimax/audio_vae.py` | Audio VAE 零损多相分解 `groups=C` `conv1d`（`-73.1%`） |
-| 4 | [04_ops_int8_nz.patch](patches/04_ops_int8_nz.patch) | `comfy/ops.py` | INT8 动态量化与 W8A8 NZ 权重格式转换 |
-| 5 | [05_samplers_vae_residency.patch](patches/05_samplers_vae_residency.patch) | `comfy/samplers.py` | 双 VAE HBM 常驻（`H3_KEEP_VAE_RESIDENT=all`） |
-| 6 | [06_video_types_stream_encode.patch](patches/06_video_types_stream_encode.patch) | `comfy_api/latest/_input_impl/video_types.py` | 连续 uint8 排布与流式 MP4 封装器 |
-| 7 | [07_nodes_stream_encode.patch](patches/07_nodes_stream_encode.patch) | `comfy_extras/nodes_minimax_h3.py` | 解码到编码流式交接（`H3_STREAM_ENCODE=1`） |
-| 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch) | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *（可选）* 设备侧逐拍耗时与 NPU Profiler 埋点 |
+| 1 | [01_dit_model_opt.patch](patches/01_dit_model_opt.patch)（`+502` 行） | `comfy/ldm/minimax/model.py` | NPU RMSNorm / RoPE 融合、`H3_PFA`、DiT BF16 FIA（`dit_only`, `bnsd_v3`）、RoPE PAD128、常驻 `.out()` 缓冲 |
+| 2 | [02_vvae_opt.patch](patches/02_vvae_opt.patch)（`+214` 行） | `comfy/ldm/minimax/vae.py` | NPU RMSNorm / SwiGLU / 3D RoPE 融合（`H3_VAE_*`）、Video VAE FP16 PFA、原生 `tile=256 / ov=32 / B=2`、流式解码 |
+| 3 | [03_avae_polyphase.patch](patches/03_avae_polyphase.patch)（`+303` 行） | `comfy/ldm/minimax/audio_vae.py` | Audio VAE 零损多相分解 `groups=C` `conv1d`（`-73.1%`）与 `_apply` 缓存自动清理 |
+| 4 | [04_ops_int8_nz.patch](patches/04_ops_int8_nz.patch)（`+181` 行） | `comfy/ops.py` | NPU RMSNorm/SwiGLU 融合（`_NpuFusedActivations`）、INT8 动态量化（`H3_INT8_DQ`）、W8A8 NZ（`H3_W8A8_NZ`） |
+| 5 | [05_samplers_vae_residency.patch](patches/05_samplers_vae_residency.patch)（`+47` 行） | `comfy/samplers.py` | 双 VAE HBM 常驻（`H3_KEEP_VAE_RESIDENT=all`） |
+| 6 | [06_video_types_stream_encode.patch](patches/06_video_types_stream_encode.patch)（`+280` 行） | `comfy_api/latest/_input_impl/video_types.py` | 批量帧转换、连续 uint8 排布（`H3_ENCODE_CONTIG_U8`）与流式 MP4 封装器（`StreamH264Encoder`） |
+| 7 | [07_nodes_stream_encode.patch](patches/07_nodes_stream_encode.patch)（`+42` 行） | `comfy_extras/nodes_minimax_h3.py` | 模型常驻（`H3_KEEP_MODEL=1`）与解码到编码流式交接（`H3_STREAM_ENCODE=1`） |
+| 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch)（`+101` 行） | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *（可选）* 设备侧逐拍耗时（`H3_DEVICE_STEPS`）与 NPU Profiler（`H3_PROFILE_DIR`）埋点 |
 
 ```bash
 # 方式 A：在干净上游 ComfyUI 根目录按序应用 Before -> After 补丁

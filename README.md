@@ -42,25 +42,28 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
 
 ---
 
-## 2. Engineering Architecture (`Before → After`)
+## 2. Engineering Architecture — Complete `Before → After` Changes
 
-All optimizations are isolated behind environment variables (complete runtime configuration in [configs/optimized.env](configs/optimized.env)) while keeping clean native `tile_size=256` defaults in source for zero-code-change A/B testing and rollback:
+Every optimization from the unmodified upstream baseline (`63.85–64.12 s/clip`) to the final build (`25.73 s/clip`) is shipped in [src/](src/) and [patches/](patches/) (`+1,670` lines across 8 files), controlled via environment flags (see [configs/optimized.env](configs/optimized.env)) while keeping clean native `tile_size=256` defaults:
 
-1. **DiT Compute & Fused Attention (`model.py`, `ops.py`)**:
-   - INT8 dynamic quantization (`H3_INT8_DQ=1`) with NZ-format W8A8 linear weights (`H3_W8A8_NZ=1`).
-   - BF16 `torch_npu.npu_fused_infer_attention_score` scoped strictly to DiT blocks (`H3_DIT_FIA=dit_only`, excluding the 2 RefinerBlocks to protect audio fidelity) with `bnsd_v3` layout (`H3_DIT_FIA_LAYOUT=bnsd_v3`) and RoPE head-dim 128 padding (`H3_DIT_ROPE_PAD128=1`).
+1. **DiT NPU Operator Fusion, INT8 Quantization & Fused Attention (`model.py`, `ops.py`)**:
+   - **Ascend NPU Fused Primitives (enabled by default in code)**: Replaces unfused PyTorch ops with `torch_npu.npu_rms_norm`, `torch_npu.npu_swiglu` (`_NpuFusedActivations`), `torch_npu.npu_rotary_mul` (3D/1D RoPE), and `torch_npu.npu_prompt_flash_attention` (`H3_PFA=1` fallback path).
+   - **W8A8 INT8 Dynamic Quantization + NZ Weight Layout**: Activates `torch_npu.npu_dynamic_quant` + `QuantBatchMatmulV3` (`H3_INT8_DQ=1`) and converts DiT main-trunk linear weights to Ascend NZ format via `torch_npu.npu_format_cast` (`H3_W8A8_NZ=1`).
+   - **DiT-Scoped BF16 FIA & RoPE Alignment**: Upgrades DiT attention to BF16 `torch_npu.npu_fused_infer_attention_score` (`H3_DIT_FIA=dit_only`, keeping the 2 RefinerBlocks on the safe path to protect audio fidelity) with `bnsd_v3` layout (`H3_DIT_FIA_LAYOUT=bnsd_v3`) and RoPE head-dim 128 alignment (`H3_DIT_ROPE_PAD128=1`).
 2. **Tail-Latency Stabilization (`model.py`)**:
    - Telemetry on NPU 1 slow steps showed inflated FIA external data-load latency (`27.28 → 46.00 ms`) while Cube/Vector compute times stayed flat and clocks held steady at `1650 MHz / reason=0` across 224 samples — **ruling out an earlier power-throttling hypothesis**.
    - Reusing a persistent ~`205 MiB` FIA `.out()` buffer across requests (`H3_DIT_FIA_PERSIST_OUT=1`) eliminated `empty_cache()` buffer churn, tightening NPU 1 hot latency spread from `1.14 s → 0.11 s` with **`0/120` slow steps** and bit-identical output. *(Physical-page / HBM bank remapping after `empty_cache()` remains an unprobed working hypothesis.)*
-3. **Video VAE FP16 PFA & Native `tile=256` Batched Decode (`vae.py`)**:
-   - Preserves native `tile_size=256` (`H3_VVAE_TILE_SIZE=256`) to keep `ViT3DDecoder` 3D RoPE strictly in-distribution with zero 16 px periodic artifacts.
-   - Enables FP16 PFA (`H3_VVAE_PFA_FP16=1`), narrows decode minimum overlap (`64 → 32 px`, cutting `864×480` spatial tiles from `5×3=15` to `4×2=8`), and batches tiles at `B=2` (`H3_VVAE_TILE_BATCH=2`, `48 tiles → 24 batches`), dropping Video VAE decode from **`18.64 s → 4.17 s`**.
+3. **Video VAE NPU Fusion, FP16 PFA & Native `tile=256` Batched Decode (`vae.py`)**:
+   - **36-Layer ViT NPU Fused Ops (enabled by default in code)**: Replaces unfused RMSNorm, SwiGLU, and split-half 3D RoPE inside `ViT3DDecoder` with `torch_npu.npu_rms_norm` (`H3_VAE_RMS`), `torch_npu.npu_swiglu` (`H3_VAE_SWIGLU`), and `torch_npu.npu_rotary_mul` (`H3_VAE_ROPE`).
+   - **FP16 PFA & Native `tile=256` Batched Decode**: Preserves native `tile_size=256` (`H3_VVAE_TILE_SIZE=256`) to keep 3D RoPE strictly in-distribution with zero 16 px periodic artifacts, enables FP16 PFA (`H3_VVAE_PFA_FP16=1`), narrows decode minimum overlap (`64 → 32 px`, reducing `864×480` spatial tiles from `5×3=15` to `4×2=8`), and batches tiles at `B=2` (`H3_VVAE_TILE_BATCH=2`, `48 tiles → 24 batches`), cutting Video VAE decode from **`18.64 s → 4.17 s`**.
 4. **Audio VAE Zero-Loss Polyphase Decomposition (`audio_vae.py`)**:
    - Rewrites all 127 `UpSample1d` and 7 `BigVGAN` `ConvTranspose1d` ops into mathematically equivalent polyphase `groups=C` `conv1d` (`H3_AVAE_POLYPHASE=1`), with a lightweight single-entry Python cache `_h3_poly_cache` keyed by `(device, data_ptr, _version)` and automatic invalidation in `_apply()` on model offload/reload.
    - Cuts Audio VAE (`node 121`) from **`1.10 s → 0.30 s` (`-73.1%`, `9.39×` module speedup)** with **`48/48` bit-identical H.264 & WAV PCM MD5** (`max_err = 0.000e+00 / raw_f32_eq = True` on CPU & NPU).
 5. **Model + Dual-VAE HBM Residency & Streamed MP4 Encode (`samplers.py`, `nodes_minimax_h3.py`, `video_types.py`)**:
    - Keeps DiT and both VAEs resident on HBM (`H3_KEEP_MODEL=1`, `H3_KEEP_VAE_RESIDENT=all`, `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`), eliminating hot offload (`0.000 s`) and lowering 8-card peak HBM by **`~1.3 GiB`** (`31,707 → 30,354–30,401 MiB`).
-   - Contiguous uint8 staging (`H3_ENCODE_CONTIG_U8=1`) and streamed MP4 encoding (`H3_STREAM_ENCODE=1`) overlap `x264` encoding with Video VAE decode, reducing `T_encode` from **`2.39 s → 0.43–0.49 s`**.
+   - Contiguous uint8 staging (`H3_ENCODE_CONTIG_U8=1`), bulk frame conversion (`_bulk_u8_frames`), and streamed MP4 encoding (`StreamH264Encoder`, `H3_STREAM_ENCODE=1`) overlap `x264` encoding with Video VAE decode, reducing `T_encode` from **`2.39 s → 0.43–0.49 s`**.
+6. **Optional Device-Side Telemetry & NPU Profiler (`custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py`)**:
+   - Adds zero-math-impact per-step NPU event timing (`H3_DEVICE_STEPS`) and `torch_npu.profiler` hooks (`H3_PROFILE_DIR`, disabled by default).
 
 ---
 
@@ -68,16 +71,16 @@ All optimizations are isolated behind environment variables (complete runtime co
 
 The repository ships **both** complete drop-in optimized source files ([src/](src/)) and clean unified **Before → After** patches ([patches/](patches/), standard `git apply -p1` paths verified `0-fuzz / 0-reject` against unmodified upstream ComfyUI):
 
-| Order | Unified Patch (`Before → After`) | Drop-in Source (`src/`) | Subsystem |
+| Order | Unified Patch (`Before → After`) | Drop-in Source (`src/`) | Complete Changes Included |
 |---:|---|---|---|
-| 1 | [01_dit_model_opt.patch](patches/01_dit_model_opt.patch) | `comfy/ldm/minimax/model.py` | DiT BF16 FIA (`dit_only`, `bnsd_v3`), RoPE PAD128, persistent `.out()` |
-| 2 | [02_vvae_opt.patch](patches/02_vvae_opt.patch) | `comfy/ldm/minimax/vae.py` | Video VAE FP16 PFA, native `tile=256 / ov=32 / B=2`, streamed decode |
-| 3 | [03_avae_polyphase.patch](patches/03_avae_polyphase.patch) | `comfy/ldm/minimax/audio_vae.py` | Audio VAE zero-loss polyphase `groups=C` `conv1d` (`-73.1%`) |
-| 4 | [04_ops_int8_nz.patch](patches/04_ops_int8_nz.patch) | `comfy/ops.py` | INT8 dynamic quantization & W8A8 NZ weight conversion |
-| 5 | [05_samplers_vae_residency.patch](patches/05_samplers_vae_residency.patch) | `comfy/samplers.py` | Dual-VAE HBM residency (`H3_KEEP_VAE_RESIDENT=all`) |
-| 6 | [06_video_types_stream_encode.patch](patches/06_video_types_stream_encode.patch) | `comfy_api/latest/_input_impl/video_types.py` | Contiguous uint8 staging & streamed MP4 muxer |
-| 7 | [07_nodes_stream_encode.patch](patches/07_nodes_stream_encode.patch) | `comfy_extras/nodes_minimax_h3.py` | Streamed decode-to-encode handoff (`H3_STREAM_ENCODE=1`) |
-| 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch) | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *(Optional)* Device-side per-step timing & NPU profiler hooks |
+| 1 | [01_dit_model_opt.patch](patches/01_dit_model_opt.patch) (`+502` lines) | `comfy/ldm/minimax/model.py` | NPU RMSNorm / RoPE fused ops, `H3_PFA`, DiT BF16 FIA (`dit_only`, `bnsd_v3`), RoPE PAD128, persistent `.out()` |
+| 2 | [02_vvae_opt.patch](patches/02_vvae_opt.patch) (`+214` lines) | `comfy/ldm/minimax/vae.py` | NPU RMSNorm / SwiGLU / 3D RoPE (`H3_VAE_*`), Video VAE FP16 PFA, native `tile=256 / ov=32 / B=2`, streamed decode |
+| 3 | [03_avae_polyphase.patch](patches/03_avae_polyphase.patch) (`+303` lines) | `comfy/ldm/minimax/audio_vae.py` | Audio VAE zero-loss polyphase `groups=C` `conv1d` (`-73.1%`) + `_apply` cache invalidation |
+| 4 | [04_ops_int8_nz.patch](patches/04_ops_int8_nz.patch) (`+181` lines) | `comfy/ops.py` | NPU fused RMSNorm/SwiGLU (`_NpuFusedActivations`), INT8 dynamic quant (`H3_INT8_DQ`), W8A8 NZ (`H3_W8A8_NZ`) |
+| 5 | [05_samplers_vae_residency.patch](patches/05_samplers_vae_residency.patch) (`+47` lines) | `comfy/samplers.py` | Dual-VAE HBM residency (`H3_KEEP_VAE_RESIDENT=all`) |
+| 6 | [06_video_types_stream_encode.patch](patches/06_video_types_stream_encode.patch) (`+280` lines) | `comfy_api/latest/_input_impl/video_types.py` | Bulk frame conversion, contiguous uint8 staging (`H3_ENCODE_CONTIG_U8`), streamed MP4 encoder (`StreamH264Encoder`) |
+| 7 | [07_nodes_stream_encode.patch](patches/07_nodes_stream_encode.patch) (`+42` lines) | `comfy_extras/nodes_minimax_h3.py` | Model residency (`H3_KEEP_MODEL=1`) & streamed decode-to-encode handoff (`H3_STREAM_ENCODE=1`) |
+| 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch) (`+101` lines) | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *(Optional)* Device-side per-step timing (`H3_DEVICE_STEPS`) & NPU profiler (`H3_PROFILE_DIR`) |
 
 ```bash
 # Option A: Apply unified Before -> After patches onto clean upstream ComfyUI
