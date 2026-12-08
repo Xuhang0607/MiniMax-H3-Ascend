@@ -1,0 +1,350 @@
+--- a/comfy/ldm/minimax/audio_vae.py
++++ b/comfy/ldm/minimax/audio_vae.py
+@@ -9,6 +9,7 @@
+ #   Alias-free ops:   junjun3518/alias-free-torch (Apache-2.0), julius (MIT)
+ 
+ import math
++import os
+ 
+ import torch
+ import torch.nn as nn
+@@ -17,6 +18,262 @@
+ import comfy.ops
+ 
+ ops = comfy.ops.disable_weight_init
++
++_AVAE_POLYPHASE = os.environ.get("H3_AVAE_POLYPHASE", "0").strip().lower() in ("1", "true", "yes", "on")
++_POLY_STATS = [0, 0, 0]  # [upsample_hits, convt_hits, fallbacks]
++
++
++def _as_int1(v):
++    if isinstance(v, (tuple, list)):
++        if len(v) != 1:
++            return None
++        return int(v[0])
++    return int(v)
++
++
++def poly_conv1d_groupsC(
++    x,
++    weight,
++    bias=None,
++    stride=1,
++    padding=0,
++    output_padding=0,
++    groups=1,
++    dilation=1,
++    scale=1.0,
++    crop_left=None,
++    crop_right=None,
++    cache_owner=None,
++):
++    """Mathematically exact polyphase F.conv1d replacement for 1D transposed conv.
++
++    Supports both depthwise UpSample1d (shared [1, 1, K] filter, groups=C) and
++    general ConvTranspose1d ([C_in, C_out//G, K], optional bias, arbitrary L).
++    Returns None on unexpected parameters so the caller safely falls back.
++    Rearranged weights are stored ONLY as a plain Python attribute (_h3_poly_cache),
++    keyed by (weight.device, weight.data_ptr(), weight._version, ...) keeping a
++    single latest entry to avoid interfering with state_dict/cast_delta and to
++    handle CPU<->NPU offload/reload safely without device mismatch or leaks.
++    """
++    if torch.is_grad_enabled() and (
++        x.requires_grad
++        or weight.requires_grad
++        or (bias is not None and bias.requires_grad)
++    ):
++        _POLY_STATS[2] += 1
++        return None
++
++    s = _as_int1(stride)
++    p = _as_int1(padding)
++    op = _as_int1(output_padding)
++    d = _as_int1(dilation)
++    g = int(groups)
++    if (
++        x.ndim != 3
++        or weight.ndim != 3
++        or s is None or p is None or op is None or d is None
++        or d != 1 or s <= 1 or p < 0 or op < 0 or g <= 0
++    ):
++        _POLY_STATS[2] += 1
++        return None
++
++    B, C_in, L = x.shape
++    K = int(weight.shape[-1])
++    if L <= 0 or C_in <= 0 or K <= 0 or (C_in % g != 0):
++        _POLY_STATS[2] += 1
++        return None
++
++    K_p = (K + s - 1) // s
++    is_shared_dw = (g == C_in and int(weight.shape[0]) == 1 and int(weight.shape[1]) == 1)
++    b_key = (
++        None
++        if bias is None
++        else (bias.device, bias.data_ptr(), bias._version, bias.dtype, tuple(bias.shape))
++    )
++
++    if is_shared_dw:
++        C_out = C_in
++        if bias is not None and tuple(bias.shape) != (C_out,):
++            _POLY_STATS[2] += 1
++            return None
++        if crop_left is not None or crop_right is not None:
++            if crop_left is None or crop_right is None or p != 0 or op != 0:
++                _POLY_STATS[2] += 1
++                return None
++            L_ct = (L - 1) * s + K
++            L_out = L_ct - int(crop_left) - int(crop_right)
++            if L_out <= 0:
++                _POLY_STATS[2] += 1
++                return None
++            cov_start = (K_p - 1) * s
++            cov_end = L * s
++            if L >= K_p and int(crop_left) >= cov_start and (L_ct - int(crop_right)) <= cov_end:
++                conv_pad = 0
++                trim_l = int(crop_left) - cov_start
++                q_expected = L - K_p + 1
++            else:
++                conv_pad = K_p - 1
++                trim_l = int(crop_left)
++                q_expected = L + K_p - 1
++        else:
++            L_out = (L - 1) * s - 2 * p + K + op
++            if L_out <= 0:
++                _POLY_STATS[2] += 1
++                return None
++            conv_pad = K_p - 1
++            trim_l = p
++            q_expected = L + K_p - 1
++
++        if trim_l < 0 or trim_l + L_out > q_expected * s:
++            _POLY_STATS[2] += 1
++            return None
++
++        key = (
++            weight.device,
++            weight.data_ptr(),
++            weight._version,
++            x.device,
++            x.dtype,
++            "dw",
++            C_in,
++            s,
++            K,
++            float(scale),
++            b_key,
++        )
++        cache = getattr(cache_owner, "_h3_poly_cache", None) if cache_owner is not None else None
++        if cache is not None and cache[0] == key:
++            w_poly, b_poly = cache[1], cache[2]
++        else:
++            f = comfy.ops.cast_to_input(weight, x).view(-1)
++            if scale != 1.0:
++                f = f * scale
++            rem = K_p * s - K
++            if rem > 0:
++                f = F.pad(f, (0, rem))
++            w_s = f.view(K_p, s).flip(0).transpose(0, 1).unsqueeze(1).contiguous()
++            w_poly = w_s.unsqueeze(0).expand(C_in, s, 1, K_p).reshape(s * C_in, 1, K_p).contiguous()
++            if bias is not None:
++                b_cast = comfy.ops.cast_to_input(bias, x).view(C_out)
++                b_poly = b_cast.unsqueeze(1).expand(C_out, s).reshape(C_out * s).contiguous()
++            else:
++                b_poly = None
++            if cache_owner is not None:
++                cache_owner._h3_poly_cache = (key, w_poly, b_poly)
++
++        y = F.conv1d(x, w_poly, bias=b_poly, stride=1, padding=conv_pad, groups=C_in)
++        Q = y.shape[-1]
++        y = y.view(B, C_out, s, Q).transpose(2, 3).reshape(B, C_out, Q * s)
++        return y[..., trim_l : trim_l + L_out]
++
++    # General ConvTranspose1d path
++    if crop_left is not None or crop_right is not None or int(weight.shape[0]) != C_in:
++        _POLY_STATS[2] += 1
++        return None
++    C_in_g = C_in // g
++    C_out_g = int(weight.shape[1])
++    C_out = C_out_g * g
++    if C_out <= 0 or (bias is not None and tuple(bias.shape) != (C_out,)):
++        _POLY_STATS[2] += 1
++        return None
++    L_out = (L - 1) * s - 2 * p + K + op
++    conv_pad = K_p - 1
++    q_expected = L + K_p - 1
++    trim_l = p
++    if L_out <= 0 or trim_l + L_out > q_expected * s:
++        _POLY_STATS[2] += 1
++        return None
++
++    key = (
++        weight.device,
++        weight.data_ptr(),
++        weight._version,
++        x.device,
++        x.dtype,
++        "gen",
++        C_in,
++        C_out,
++        g,
++        s,
++        K,
++        float(scale),
++        b_key,
++    )
++    cache = getattr(cache_owner, "_h3_poly_cache", None) if cache_owner is not None else None
++    if cache is not None and cache[0] == key:
++        w_poly, b_poly = cache[1], cache[2]
++    else:
++        w = comfy.ops.cast_to_input(weight, x)
++        if scale != 1.0:
++            w = w * scale
++        rem = K_p * s - K
++        if rem > 0:
++            w = F.pad(w, (0, rem))
++        w_poly = (
++            w.reshape(g, C_in_g, C_out_g, K_p, s)
++            .flip(3)
++            .permute(0, 2, 4, 1, 3)
++            .reshape(C_out * s, C_in_g, K_p)
++            .contiguous()
++        )
++        if bias is not None:
++            b_cast = comfy.ops.cast_to_input(bias, x).view(C_out)
++            b_poly = b_cast.unsqueeze(1).expand(C_out, s).reshape(C_out * s).contiguous()
++        else:
++            b_poly = None
++        if cache_owner is not None:
++            cache_owner._h3_poly_cache = (key, w_poly, b_poly)
++
++    y = F.conv1d(x, w_poly, bias=b_poly, stride=1, padding=conv_pad, groups=g)
++    Q = y.shape[-1]
++    y = y.view(B, C_out, s, Q).transpose(2, 3).reshape(B, C_out, Q * s)
++    return y[..., trim_l : trim_l + L_out]
++
++
++def _run_conv_transpose1d_poly(mod, x):
++    if (
++        not isinstance(mod, nn.ConvTranspose1d)
++        or len(getattr(mod, "weight_function", ())) > 0
++        or len(getattr(mod, "bias_function", ())) > 0
++    ):
++        _POLY_STATS[2] += 1
++        return mod(x)
++    run_op = getattr(comfy.ops, "run_every_op", None)
++    if run_op is not None:
++        run_op()
++    if getattr(mod, "comfy_cast_weights", False):
++        with comfy.ops.CastBiasWeightContext(mod, x, offloadable=True) as (weight, bias):
++            owner = mod if (weight is mod.weight and (bias is None or bias is mod.bias)) else None
++            out = poly_conv1d_groupsC(
++                x,
++                weight,
++                bias=bias,
++                stride=mod.stride,
++                padding=mod.padding,
++                output_padding=mod.output_padding,
++                groups=mod.groups,
++                dilation=mod.dilation,
++                cache_owner=owner,
++            )
++            if out is not None:
++                _POLY_STATS[1] += 1
++                return out
++        return mod(x)
++    out = poly_conv1d_groupsC(
++        x,
++        mod.weight,
++        bias=mod.bias,
++        stride=mod.stride,
++        padding=mod.padding,
++        output_padding=mod.output_padding,
++        groups=mod.groups,
++        dilation=mod.dilation,
++        cache_owner=mod,
++    )
++    if out is not None:
++        _POLY_STATS[1] += 1
++        return out
++    return mod(x)
+ 
+ 
+ # Snake activations
+@@ -96,9 +353,32 @@
+             kaiser_sinc_filter1d(cutoff=0.5 / ratio, half_width=0.6 / ratio, kernel_size=kernel_size),
+         )
+ 
++    def _apply(self, fn):
++        if hasattr(self, "_h3_poly_cache"):
++            self._h3_poly_cache = None
++        return super()._apply(fn)
++
+     def forward(self, x):
+         _, C, _ = x.shape
+         x = F.pad(x, (self.pad, self.pad), mode="replicate")
++        if _AVAE_POLYPHASE:
++            out = poly_conv1d_groupsC(
++                x,
++                self.filter,
++                bias=None,
++                stride=self.stride,
++                padding=0,
++                output_padding=0,
++                groups=C,
++                dilation=1,
++                scale=self.ratio,
++                crop_left=self.pad_left,
++                crop_right=self.pad_right,
++                cache_owner=self,
++            )
++            if out is not None:
++                _POLY_STATS[0] += 1
++                return out
+         x = F.conv_transpose1d(x, comfy.ops.cast_to_input(self.filter.expand(C, -1, -1), x), stride=self.stride, groups=C).mul_(self.ratio)
+         x = x[..., self.pad_left:-self.pad_right]
+         return x
+@@ -351,12 +631,22 @@
+         self.activation_post = Activation1d(activation=SnakeBeta(ch))
+         self.conv_post = ops.Conv1d(ch, 1, 7, 1, padding=3, bias=False)
+ 
++    def _apply(self, fn):
++        for up_list in getattr(self, "ups", ()):
++            for up in up_list:
++                if hasattr(up, "_h3_poly_cache"):
++                    up._h3_poly_cache = None
++        return super()._apply(fn)
++
+     def forward(self, x):
+         x = self.conv_pre(x)
+ 
+         for i in range(self.num_upsamples):
+             for i_up in range(len(self.ups[i])):
+-                x = self.ups[i][i_up](x)
++                if _AVAE_POLYPHASE:
++                    x = _run_conv_transpose1d_poly(self.ups[i][i_up], x)
++                else:
++                    x = self.ups[i][i_up](x)
+             xs = None
+             for j in range(self.num_kernels):
+                 if xs is None:
+@@ -421,7 +711,18 @@
+         std = self.latents_std.view(1, -1, 1).to(device=z.device, dtype=z.dtype)
+         z = z * std + mean
+         x = self.dec_in_proj(z)
+-        x = self.decoder(x)  # [b * s, 1, L], already clamped to [-1, 1]
++        if _AVAE_POLYPHASE:
++            h0_up, h0_ct, h0_fb = _POLY_STATS
++            x = self.decoder(x)  # [b * s, 1, L], already clamped to [-1, 1]
++            du = _POLY_STATS[0] - h0_up
++            dc = _POLY_STATS[1] - h0_ct
++            df = _POLY_STATS[2] - h0_fb
++            print(
++                f"[H3_AVAE_POLYPHASE] enabled=1 upsample_hits={du} convt_hits={dc} fallbacks={df} total_hits={_POLY_STATS[0] + _POLY_STATS[1]}",
++                flush=True,
++            )
++        else:
++            x = self.decoder(x)  # [b * s, 1, L], already clamped to [-1, 1]
+         return x.reshape(b, s, -1)
+ 
+     def encode(self, waveform):

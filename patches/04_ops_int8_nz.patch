@@ -1,0 +1,236 @@
+--- a/comfy/ops.py
++++ b/comfy/ops.py
+@@ -473,6 +473,56 @@
+         self.state = self.slf = None
+         uncast_bias_weight(slf, *state)
+ 
++class _NpuFusedActivations:
++    """Lazily resolved torch_npu entry points, or None when unavailable."""
++
++    rms_norm = "unset"
++    swiglu = "unset"
++
++    @classmethod
++    def get(cls, name):
++        cur = getattr(cls, name, "unset")
++        if cur == "unset":
++            cur = None
++            try:
++                import torch_npu
++                cur = getattr(torch_npu, name, None)
++            except Exception:
++                cur = None
++            setattr(cls, name, cur)
++        return cur
++
++
++def npu_rms_norm(input, weight, eps):
++    """RMSNorm over the last dim through the fused Ascend kernel.
++
++    ``torch.nn.RMSNorm`` / ``F.rms_norm`` run as cast-to-fp32, pow, mean, rsqrt,
++    mul, mul, cast-back: seven kernels and seven passes over the activation.
++    ``torch_npu.npu_rms_norm`` does the same maths (fp32 accumulation inside the
++    kernel) in one. Measured on [15007, 5376] bf16: 4.89 ms -> 0.57 ms, and the
++    two casts it replaces are a further ~1.6 ms of the profile.
++
++    Returns None when the fast path does not apply, so callers fall back to the
++    reference implementation unchanged.
++    """
++    if weight is None or weight.dim() != 1:
++        return None
++    if input.dtype not in (torch.float16, torch.bfloat16) or weight.dtype != input.dtype:
++        return None
++    if input.shape[-1] != weight.numel() or input.device.type != "npu":
++        return None
++    if weight.device != input.device or comfy.model_management.in_training:
++        return None
++    op = _NpuFusedActivations.get("npu_rms_norm")
++    if op is None:
++        return None
++    if not input.is_contiguous():
++        input = input.contiguous()
++    if not weight.is_contiguous():
++        weight = weight.contiguous()
++    return op(input, weight, float(eps))[0]
++
++
+ class CastWeightBiasOp:
+     comfy_cast_weights = False
+     weight_function = []
+@@ -678,14 +728,20 @@
+ 
+         def forward_comfy_cast_weights(self, input):
+             with CastBiasWeightContext(self if self.weight is not None else None, input, offloadable=True) as (weight, bias):
++                fused = npu_rms_norm(input, weight, self.eps)
++                if fused is not None:
++                    return fused
+                 return torch.nn.functional.rms_norm(input, self.normalized_shape, weight, self.eps)
+ 
+         def forward(self, *args, **kwargs):
+             run_every_op()
+             if self.comfy_cast_weights or len(self.weight_function) > 0 or len(self.bias_function) > 0:
+                 return self.forward_comfy_cast_weights(*args, **kwargs)
+-            else:
+-                return super().forward(*args, **kwargs)
++            if len(args) == 1 and not kwargs:
++                fused = npu_rms_norm(args[0], self.weight, self.eps)
++                if fused is not None:
++                    return fused
++            return super().forward(*args, **kwargs)
+ 
+     class ConvTranspose2d(torch.nn.ConvTranspose2d, CastWeightBiasOp):
+         def reset_parameters(self):
+@@ -938,7 +994,46 @@
+     get_layout_class,
+ )
+ 
++def _npu_swiglu_op():
++    """Lazily resolved torch_npu.npu_swiglu, or None."""
++    global _NPU_SWIGLU_OP
++    try:
++        return _NPU_SWIGLU_OP
++    except NameError:
++        pass
++    op = None
++    try:
++        import torch_npu
++        op = getattr(torch_npu, "npu_swiglu", None)
++    except Exception:
++        op = None
++    _NPU_SWIGLU_OP = op
++    return op
++
++
++def npu_swiglu(x):
++    """``silu(x[..., :half]) * x[..., half:]`` through the fused Ascend kernel.
++
++    The eager form is chunk + silu + mul: three kernels, and both halves are
++    strided views of ``x`` so silu and the mul each hit the activation twice.
++    Measured on [15007, 2 * 14336] bf16: 6.11 ms -> 2.20 ms.
++
++    ``npu_swiglu`` needs a contiguous input, hence the guard.
++    """
++    if (x.dim() < 2 or x.shape[-1] % 2 != 0 or x.numel() == 0
++            or x.dtype not in (torch.float16, torch.bfloat16) or x.device.type != "npu"
++            or comfy.model_management.in_training):
++        return None
++    op = _npu_swiglu_op()
++    if op is None:
++        return None
++    return op(x.contiguous(), -1)
++
++
+ def _swiglu_eager(x):
++    fused = npu_swiglu(x)
++    if fused is not None:
++        return fused
+     gate, up = x.chunk(2, dim=-1)
+     return torch.nn.functional.silu(gate).mul_(up)
+ 
+@@ -985,6 +1080,46 @@
+     )
+ 
+ 
++
++# --- S3: fused activation quant (default ON; H3_INT8_DQ=0 disables) ---------
++import os as _os
++import atexit as _atexit
++import json as _json
++
++_INT8_DQ = _os.environ.get("H3_INT8_DQ", "1") != "0"
++_INT8_DQ_STATS = {"dq": 0, "rowwise": 0, "eager_scale": 0}
++
++
++def _dump_int8_stats():
++    p = _os.environ.get("H3_INT8_STATS")
++    if not p:
++        return
++    try:
++        with open(p, "w", encoding="utf-8") as f:
++            _json.dump(_INT8_DQ_STATS, f)
++    except Exception:
++        pass
++
++
++_atexit.register(_dump_int8_stats)
++
++_W8A8_NZ = _os.environ.get("H3_W8A8_NZ", "0") == "1"
++_W8A8_NZ_SHAPES = ((28672, 5376), (21504, 5376))
++_W8A8_NZ_STATS = {"cast": 0, "nz_fc1": 0, "nz_qkv": 0, "last_cast": 0}
++
++
++def _dump_w8a8_nz_stats():
++    if _W8A8_NZ or _W8A8_NZ_STATS["cast"] or _W8A8_NZ_STATS["nz_fc1"] or _W8A8_NZ_STATS["nz_qkv"]:
++        print(
++            f"[H3_W8A8_NZ] exit enabled={int(_W8A8_NZ)} cast={_W8A8_NZ_STATS['cast']} "
++            f"nz_fc1={_W8A8_NZ_STATS['nz_fc1']} nz_qkv={_W8A8_NZ_STATS['nz_qkv']}",
++            flush=True,
++        )
++
++
++_atexit.register(_dump_w8a8_nz_stats)
++# --- end S3 ---------------------------------------------------------------
++
+ def _npu_int8_linear(input, weight, bias=None, input_act=None, input_scale=None, rotated_input=None):
+     import torch_npu
+     from comfy_kitchen.tensor.int8_utils import _build_hadamard, _rotate_activation
+@@ -994,6 +1129,37 @@
+ 
+     qdata, weight_scale = TensorWiseINT8Layout.get_plain_tensors(weight)
+     qdata = qdata.to(device=input.device).contiguous()
++    if (
++        _W8A8_NZ
++        and qdata.device.type == "npu"
++        and qdata.dtype == torch.int8
++        and tuple(qdata.shape) in _W8A8_NZ_SHAPES
++    ):
++        if int(torch_npu.get_npu_format(qdata)) != 29:
++            try:
++                torch.npu.config.allow_internal_format = True
++                nz_qdata = torch_npu.npu_format_cast(qdata, 29)
++            finally:
++                torch.npu.config.allow_internal_format = False
++            if hasattr(weight, "_qdata"):
++                weight._qdata = nz_qdata
++            qdata = nz_qdata
++            del nz_qdata
++            _W8A8_NZ_STATS["cast"] += 1
++        if int(torch_npu.get_npu_format(qdata)) == 29:
++            if qdata.shape[0] == 28672:
++                _W8A8_NZ_STATS["nz_fc1"] += 1
++            else:
++                _W8A8_NZ_STATS["nz_qkv"] += 1
++            total_nz = _W8A8_NZ_STATS["nz_fc1"] + _W8A8_NZ_STATS["nz_qkv"]
++            if total_nz % 400 == 0:
++                cast_delta = _W8A8_NZ_STATS["cast"] - _W8A8_NZ_STATS["last_cast"]
++                _W8A8_NZ_STATS["last_cast"] = _W8A8_NZ_STATS["cast"]
++                print(
++                    f"[H3_W8A8_NZ] video_done total_nz={total_nz} cast_total={_W8A8_NZ_STATS['cast']} "
++                    f"cast_delta={cast_delta} nz_fc1={_W8A8_NZ_STATS['nz_fc1']} nz_qkv={_W8A8_NZ_STATS['nz_qkv']}",
++                    flush=True,
++                )
+     weight_scale = weight_scale.to(device=input.device, dtype=torch.float32).reshape(-1)
+ 
+     orig_shape = input.shape
+@@ -1010,8 +1176,20 @@
+         input_2d = _rotate_activation(input_2d, h, group_size)
+ 
+     if input_scale is None:
+-        input_qdata, input_scale = quant_ops.ck.quantize_int8_rowwise(input_2d)
++        # S3: fused per-token dynamic quant (1 kernel) instead of the eager
++        # abs/amax/div/clamp/div/round/clamp chain (6 kernels, multi-pass HBM).
++        # npu_dynamic_quant returns the DEQUANT multiplier (= absmax/127), which is
++        # exactly what npu_quant_matmul wants as pertoken_scale; it must be fp32
++        # (bf16 raises EZ1001 on this stack).
++        if _INT8_DQ and hasattr(torch_npu, "npu_dynamic_quant"):
++            input_qdata, _dq_scale = torch_npu.npu_dynamic_quant(input_2d, dst_type=torch.int8)
++            input_scale = _dq_scale.to(torch.float32).reshape(-1, 1)
++            _INT8_DQ_STATS["dq"] += 1
++        else:
++            input_qdata, input_scale = quant_ops.ck.quantize_int8_rowwise(input_2d)
++            _INT8_DQ_STATS["rowwise"] += 1
+     else:
++        _INT8_DQ_STATS["eager_scale"] += 1
+         input_scale = input_scale.to(device=input.device, dtype=torch.float32).reshape(-1, 1)
+         math_scale = input_scale.to(dtype=input.dtype)
+         math_scale = torch.where(

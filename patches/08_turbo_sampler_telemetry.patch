@@ -1,0 +1,138 @@
+--- a/custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py
++++ b/custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py
+@@ -30,6 +30,96 @@
+ import folder_paths
+ 
+ SHIFT_V, SHIFT_A = 12.0, 3.0
++
++# --- A1: one-step kernel profiler (pricing only; never use its absolute times) ---
++_PROF_DIR = os.environ.get("H3_PROFILE_DIR", "")
++_PROF_STEPS = int(os.environ.get("H3_PROFILE_STEPS", "1"))
++
++
++def _mk_profiler():
++    if not _PROF_DIR:
++        return None
++    import torch_npu.profiler as _P
++    exp = _P._ExperimentalConfig(profiler_level=_P.ProfilerLevel.Level1,
++                                 aic_metrics=_P.AiCMetrics.PipeUtilization)
++    pr = _P.profile(activities=[_P.ProfilerActivity.CPU, _P.ProfilerActivity.NPU],
++                    schedule=_P.schedule(wait=0, warmup=0, active=_PROF_STEPS, repeat=1),
++                    on_trace_ready=_P.tensorboard_trace_handler(_PROF_DIR),
++                    experimental_config=exp)
++    pr.__enter__()
++    return pr
++
++# --- S1 device-side step timing (instrumentation only) ---------------------
++import json as _json
++import threading as _threading
++import time as _time
++
++_DEVSTEPS_PATH = os.environ.get("H3_DEVICE_STEPS", "")
++_DEV_SYNC = os.environ.get("H3_DEVICE_SYNC", "1") != "0"
++_DEV_EVENTS_ENABLED = bool(_DEVSTEPS_PATH) and hasattr(torch, "npu")
++_DEVSTEPS_LOCK = _threading.Lock()
++
++
++def _devsteps_append(rec):
++    if not _DEVSTEPS_PATH:
++        return
++    try:
++        with _DEVSTEPS_LOCK:
++            with open(_DEVSTEPS_PATH, "a", encoding="utf-8") as f:
++                f.write(_json.dumps(rec, ensure_ascii=False) + "\n")
++    except Exception:
++        pass
++
++
++class _DevStepRecorder:
++    """Per-step device timing. Never changes the sampling math.
++
++    Entry event -> one event per finished step. With H3_DEVICE_SYNC=1 the host
++    blocks on torch.npu.synchronize() at every step boundary, so a callback
++    timestamp becomes a device completion time instead of a queueing time.
++    """
++
++    def __init__(self, n_steps):
++        self.n_steps = n_steps
++        self.enabled = _DEV_EVENTS_ENABLED
++        self.rows = []
++        self.forwards = 0
++        self.t_entry = _time.time()
++        self._ev = None
++        if self.enabled:
++            torch.npu.synchronize()
++            self._ev = torch.npu.Event(enable_timing=True)
++            self._ev.record()
++
++    def step(self, i, sigma):
++        self.forwards += 1
++        if not self.enabled:
++            return
++        ev = torch.npu.Event(enable_timing=True)
++        ev.record()
++        if _DEV_SYNC:
++            torch.npu.synchronize()
++        ms = self._ev.elapsed_time(ev)
++        self.rows.append({"i": int(i), "device_ms": round(float(ms), 3),
++                          "sigma": round(float(sigma), 6)})
++        self._ev = ev
++
++    def finish(self):
++        if not self.enabled:
++            return
++        torch.npu.synchronize()
++        sum_ms = float(sum(r["device_ms"] for r in self.rows))
++        _devsteps_append({
++            "kind": "sampler_steps", "pid": os.getpid(), "sync": bool(_DEV_SYNC),
++            "n_steps": self.n_steps, "forwards": self.forwards,
++            "steps": self.rows,
++            "sum_step_ms": round(sum_ms, 3),
++            "sampler_device_ms": round(sum_ms, 3),
++            "wall_ms": round((_time.time() - self.t_entry) * 1000.0, 3),
++            "t_entry_epoch": round(self.t_entry, 6),
++            "t_exit_epoch": round(_time.time(), 6),
++        })
++# --- end S1 ---------------------------------------------------------------
+ 
+ 
+ def _time_shift_sigma(sigma, fr, to):
+@@ -114,6 +204,8 @@
+         # latent. Step the whole pack with a plain flow (Euler) update — the model
+         # and ModelSamplingAV handle the audio clock. Manually re-shifting the audio
+         # here (the legacy path below) would double-apply and corrupt the audio.
++        _rec = _DevStepRecorder(len(sigmas) - 1)
++        _pr = _mk_profiler()
+         for i in trange(len(sigmas) - 1, disable=disable):
+             sv, sv_n = float(sigmas[i]), float(sigmas[i + 1])
+             denoised = model(x, sigmas[i] * s_in, **extra_args)
+@@ -122,6 +214,12 @@
+             if callback is not None:
+                 callback({"i": i, "denoised": denoised, "x": x,
+                           "sigma": sigmas[i], "sigma_hat": sigmas[i]})
++            _rec.step(i, float(sigmas[i]))
++            if _pr is not None:
++                _pr.step()
++        if _pr is not None:
++            _pr.__exit__(None, None, None)
++        _rec.finish()
+         return x
+ 
+     # Legacy ComfyUI without ModelSamplingAV: video and audio ride separate flow
+@@ -134,6 +232,7 @@
+             "MiniMaxH3TurboSampler expects the MiniMax-H3 video+audio latent "
+             "(the EmptyMiniMaxH3LatentAV / MiniMaxH3ImageToVideo output).")
+     v_numel = math.prod(shapes[0][1:])           # flat pack is [video | audio]
++    _rec = _DevStepRecorder(len(sigmas) - 1)
+     for i in trange(len(sigmas) - 1, disable=disable):   # tqdm it/s bar, like stock
+         sv, sv_n = float(sigmas[i]), float(sigmas[i + 1])
+         denoised = model(x, sigmas[i] * s_in, **extra_args)
+@@ -147,6 +246,8 @@
+         if callback is not None:
+             callback({"i": i, "denoised": denoised, "x": x,
+                       "sigma": sigmas[i], "sigma_hat": sigmas[i]})
++        _rec.step(i, float(sigmas[i]))
++    _rec.finish()
+     return x
+ 
+ 

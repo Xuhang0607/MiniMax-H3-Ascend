@@ -1,0 +1,594 @@
+--- a/comfy/ldm/minimax/model.py
++++ b/comfy/ldm/minimax/model.py
+@@ -15,9 +15,15 @@
+ """
+ 
+ import math
++import os
+ 
+ import torch
+ import torch.nn as nn
++
++try:  # Ascend NPU extras; absent on the CPU/CUDA builds of this tree
++    import torch_npu
++except ImportError:
++    torch_npu = None
+ 
+ import comfy.ldm.common_dit
+ import comfy.model_management
+@@ -31,6 +37,246 @@
+ FRAME_RESCALE = 5.0 / 3.0
+ VISUAL_COND_TIMESTEP = 0.999
+ AUDIO_COND_TIMESTEP = 1.0
++
++# ---------------------------------------------------------------- NPU PFA attention
++# npu_prompt_flash_attention (aclnnPromptFlashAttentionV3) is the inference-only
++# flash-attention entry: same math as F.scaled_dot_product_attention but it does not
++# emit the training-only softmax_max/softmax_sum/softmax_out tensors and uses a better
++# tiling.  Measured on Atlas 800I A2 (910B4), s=15007 h=56 d=128, 20 cube / 40 vector cores:
++#   kernel, strided BNSD via SDPA (model today) .. 74.44 ms =  86.7 TF
++#   kernel, contiguous BNSD, PFA bf16 ............ 62.99 ms = 102.5 TF   (1.18x)
++#   kernel, contiguous BNSD, PFA fp16 ............ 52.60 ms = 122.7 TF   (1.42x)
++#   whole segment (layout + kernel + out transpose) 76.4 -> 67.5 (bf16) -> 59.7 (fp16) ms
++#   end-to-end .................................. -0.4576 s/step, 8.672 -> 8.2144 s/step
++#   op maxdiff vs SDPA .......................... 4.9e-4 (bf16 and fp16 alike)
++# PFA rejects non-contiguous input, hence the BNSD layout step below.  If q/k/v can be
++# produced directly in BNSD-contiguous form (e.g. by a fused rmsnorm+rope), call
++# h3_pfa_attn_bnsd() instead and skip 3.3 ms/layer.  bf16 -> fp16 is lossless for the
++# value range here (RMS-normed tokens, |x| well inside fp16 range), and fp16 has 2 more
++# mantissa bits than bf16, so H3_PFA_FP16=1 is numerically fine (standalone fp16-vs-bf16
++# PFA maxdiff 4.9e-4).  It is OFF by default because in the real model the cast bf16->fp16
++# overflows: the fp16 variant produced NaN/Inf in the audio branch (AAC encoder: 'Input
++# contains (near) NaN/+-Inf') -- the range of some layer's q/k/v clearly exceeds fp16.
++# H3_PFA=0 restores the previous optimized_attention path bit-for-bit.
++_NPU_PFA = None
++_H3_PFA_TRIED = False
++_NPU_FIA = None
++_H3_FIA_TRIED = False
++_H3_FIA_STATS = {"fia_hits": 0, "fallback_hits": 0}
++_H3_FIA_ATEXIT_REG = False
++_H3_BNSD_V3_STATS = {"bnsd_v3_hits": 0, "fallback_hits": 0}
++_H3_BNSD_V3_ATEXIT_REG = False
++_H3_FIA_LAYOUT_STATS = {"layout_hits": 0, "fallback_hits": 0}
++_H3_FIA_LAYOUT_ATEXIT_REG = False
++_H3_ROPE_PAD128_STATS = {"hits": 0, "perm_layers": 0}
++_H3_ROPE_PAD128_ATEXIT_REG = False
++_H3_FIA_PERSIST_OUT_CACHE = {}
++_H3_FIA_PERSIST_OUT_STATS = {"allocs": 0, "hits": 0}
++_H3_FIA_PERSIST_OUT_ATEXIT_REG = False
++
++
++def _h3_pfa_op():
++    global _NPU_PFA, _H3_PFA_TRIED
++    if not _H3_PFA_TRIED:
++        _H3_PFA_TRIED = True
++        try:
++            import torch_npu
++            _NPU_PFA = torch_npu.npu_prompt_flash_attention
++        except Exception:
++            _NPU_PFA = None
++    return _NPU_PFA
++
++
++def _h3_fia_summary():
++    print("[H3_DIT_FIA] summary: fia_hits=%d fallback_hits=%d" % (_H3_FIA_STATS["fia_hits"], _H3_FIA_STATS["fallback_hits"]), flush=True)
++
++
++def _h3_bnsd_v3_summary():
++    print("[H3_DIT_BNSD_V3] summary: enabled=%s bnsd_v3_hits=%d fallback_hits=%d" % (
++        os.environ.get("H3_DIT_BNSD_V3", "0"),
++        _H3_BNSD_V3_STATS["bnsd_v3_hits"],
++        _H3_BNSD_V3_STATS["fallback_hits"],
++    ), flush=True)
++
++
++def _h3_fia_layout_summary():
++    print("[H3_DIT_FIA_LAYOUT] summary: mode=%s layout_hits=%d fallback_hits=%d" % (
++        os.environ.get("H3_DIT_FIA_LAYOUT", "0"),
++        _H3_FIA_LAYOUT_STATS["layout_hits"],
++        _H3_FIA_LAYOUT_STATS["fallback_hits"],
++    ), flush=True)
++
++
++def _h3_rope_pad128_summary():
++    print("[H3_DIT_ROPE_PAD128] summary: enabled=%s hits=%d perm_layers=%d" % (
++        os.environ.get("H3_DIT_ROPE_PAD128", "0"),
++        _H3_ROPE_PAD128_STATS["hits"],
++        _H3_ROPE_PAD128_STATS["perm_layers"],
++    ), flush=True)
++
++
++def _h3_fia_persist_out_summary():
++    print("[H3_DIT_FIA_PERSIST_OUT] summary: enabled=%s allocs=%d hits=%d" % (
++        os.environ.get("H3_DIT_FIA_PERSIST_OUT", "0"),
++        _H3_FIA_PERSIST_OUT_STATS["allocs"],
++        _H3_FIA_PERSIST_OUT_STATS["hits"],
++    ), flush=True)
++
++
++def _h3_rope_pad128_cos_sin(cos, sin):
++    cos_b = cos.transpose(1, 2)
++    sin_b = sin.transpose(1, 2)
++    s = cos_b.shape[2]
++    cos128 = torch.ones((1, 1, s, 128), device=cos_b.device, dtype=cos_b.dtype)
++    sin128 = torch.zeros((1, 1, s, 128), device=sin_b.device, dtype=sin_b.dtype)
++    cos128[..., :48] = cos_b[..., :48]
++    cos128[..., 64:112] = cos_b[..., 48:96]
++    sin128[..., :48] = sin_b[..., :48]
++    sin128[..., 64:112] = sin_b[..., 48:96]
++    return cos128, sin128
++
++
++def _h3_swap_head_rows(sl, heads, head_dim):
++    v = sl.view(heads, head_dim, -1)
++    tmp = v[:, 48:96, :].clone()
++    v[:, 48:64, :].copy_(v[:, 96:112, :])
++    v[:, 64:112, :].copy_(tmp)
++
++
++def _h3_swap_vec128(v):
++    tmp = v[48:96].clone()
++    v[48:64].copy_(v[96:112])
++    v[64:112].copy_(tmp)
++
++
++def _h3_fia_op():
++    global _NPU_FIA, _H3_FIA_TRIED, _H3_FIA_ATEXIT_REG
++    if not _H3_FIA_TRIED:
++        _H3_FIA_TRIED = True
++        try:
++            import torch_npu
++            _NPU_FIA = torch_npu.npu_fused_infer_attention_score
++        except Exception:
++            _NPU_FIA = None
++    if not _H3_FIA_ATEXIT_REG:
++        _H3_FIA_ATEXIT_REG = True
++        import atexit
++        atexit.register(_h3_fia_summary)
++    return _NPU_FIA
++
++
++def h3_pfa_usable(q):
++    return (os.environ.get("H3_PFA", "1") != "0"
++            and q.device.type == "npu"
++            and q.dtype in (torch.bfloat16, torch.float16)
++            and _h3_pfa_op() is not None)
++
++
++def h3_pfa_attn_bnsd(qc, kc, vc, s, h, d):
++    """q/k/v already contiguous [1, h, s, d] (BNSD) -> [s, h*d]. Zero-copy entry."""
++    out = _h3_pfa_op()(qc, kc, vc, pse_shift=None, atten_mask=None, actual_seq_lengths=None,
++                       num_heads=h, scale_value=d ** -0.5,
++                       pre_tokens=2147483647, next_tokens=2147483647,
++                       input_layout="BNSD", num_key_value_heads=0,
++                       actual_seq_lengths_kv=None, sparse_mode=0)
++    return out.squeeze(0).transpose(0, 1).reshape(s, h * d)
++
++
++def h3_fia_attn_bnsd(qc, kc, vc, s, h, d, out_layout="bnsd_v3"):
++    """q/k/v already contiguous [1, h, s, d] (BNSD) -> [s, h*d] via FIA. Zero-copy entry."""
++    global _H3_FIA_PERSIST_OUT_ATEXIT_REG
++    ilayout = "BNSD_BSND" if out_layout == "bnsd_bsnd" else "BNSD"
++    fia_op = _h3_fia_op()
++    if (
++        os.environ.get("H3_DIT_FIA_PERSIST_OUT", "0") == "1"
++        and not torch.is_grad_enabled()
++        and torch_npu is not None
++        and qc.device.type == "npu"
++    ):
++        if not _H3_FIA_PERSIST_OUT_ATEXIT_REG:
++            _H3_FIA_PERSIST_OUT_ATEXIT_REG = True
++            import atexit
++            atexit.register(_h3_fia_persist_out_summary)
++        out_shape = (qc.shape[0], s, h, d) if ilayout == "BNSD_BSND" else tuple(qc.shape)
++        ds_key = (qc.device, int(torch.npu.current_stream(qc.device).npu_stream))
++        spec = (qc.dtype, out_shape)
++        entry = _H3_FIA_PERSIST_OUT_CACHE.get(ds_key)
++        if entry is None or entry[0] != spec:
++            if entry is not None:
++                _H3_FIA_PERSIST_OUT_CACHE.pop(ds_key, None)
++                del entry
++            out_buf = torch.empty(out_shape, dtype=qc.dtype, device=qc.device)
++            lse_buf = torch.empty((0,), dtype=torch.float32, device=qc.device)
++            _H3_FIA_PERSIST_OUT_CACHE[ds_key] = (spec, out_buf, lse_buf)
++            _H3_FIA_PERSIST_OUT_STATS["allocs"] += 1
++        else:
++            out_buf, lse_buf = entry[1], entry[2]
++            _H3_FIA_PERSIST_OUT_STATS["hits"] += 1
++        fia_op.out(
++            qc, kc, vc,
++            num_heads=h,
++            scale=d ** -0.5,
++            pre_tokens=2147483647,
++            next_tokens=2147483647,
++            input_layout=ilayout,
++            num_key_value_heads=0,
++            sparse_mode=0,
++            softmax_lse_flag=False,
++            out=[out_buf, lse_buf],
++        )
++        out = out_buf
++    else:
++        out = fia_op(
++            qc, kc, vc,
++            num_heads=h,
++            scale=d ** -0.5,
++            pre_tokens=2147483647,
++            next_tokens=2147483647,
++            input_layout=ilayout,
++            num_key_value_heads=0,
++            sparse_mode=0,
++            softmax_lse_flag=False,
++        )[0]
++    if ilayout == "BNSD_BSND":
++        return out.reshape(s, h * d)
++    return out.squeeze(0).transpose(0, 1).reshape(s, h * d)
++
++
++def h3_pfa_attn(q, k, v, heads, allow_fia=True):
++    """q/k/v [s, h, d] with arbitrary stride (qkv-proj split) -> [s, h*d]."""
++    s, h, d = q.shape
++    dt = q.dtype
++    use16 = dt == torch.bfloat16 and os.environ.get("H3_PFA_FP16", "0") == "1"
++    if use16:
++        dt = torch.float16          # bf16 -> fp16 is exact in this range and 1.2x faster
++    # .to() is a no-op when the dtype already matches, so ask for .contiguous() explicitly:
++    # PFA rejects non-contiguous input, and the qkv split is a strided view.
++    qc = q.transpose(0, 1).to(dt).contiguous().unsqueeze(0)
++    kc = k.transpose(0, 1).to(dt).contiguous().unsqueeze(0)
++    vc = v.transpose(0, 1).to(dt).contiguous().unsqueeze(0)
++    fia_mode = os.environ.get("H3_DIT_FIA", "0")
++    if fia_mode == "1" or (fia_mode == "dit_only" and allow_fia):
++        fia_op = _h3_fia_op() if (dt == torch.bfloat16 and qc.ndim == 4) else None
++        if fia_op is not None:
++            out = fia_op(
++                qc, kc, vc,
++                num_heads=h,
++                scale=d ** -0.5,
++                pre_tokens=2147483647,
++                next_tokens=2147483647,
++                input_layout="BNSD",
++                num_key_value_heads=0,
++                sparse_mode=0,
++                softmax_lse_flag=False,
++            )[0].squeeze(0).transpose(0, 1).reshape(s, h * d)
++            _H3_FIA_STATS["fia_hits"] += 1
++            return out
++        _H3_FIA_STATS["fallback_hits"] += 1
++    elif fia_mode == "dit_only":
++        _H3_FIA_STATS["fallback_hits"] += 1
++    out = h3_pfa_attn_bnsd(qc, kc, vc, s, h, d)
++    return out.to(q.dtype) if use16 else out
++
+ 
+ 
+ def time_shift_sigma(sigma, from_shift, to_shift):
+@@ -130,6 +376,41 @@
+     c, s = torch.cos(ang), torch.sin(ang)
+     table = torch.stack([c, -s, s, c], dim=-1).reshape(1, angles.shape[0], 1, half, 2, 2)
+     return table.to(dtype)
++
++
++def rope_cos_sin(angles, dtype):
++    """[S, rot_dim] pair angles -> (cos, sin) tables of shape [1, S, 1, rot_dim].
++
++    npu_rotary_mul("half") computes out = cos * x + sin * cat(-x2, x1), i.e. the same
++    split-half pairing rope_rotation_table() encodes, so the same duplicated-half
++    cos/sin feeds the fused kernel directly.
++    """
++    half = angles.shape[-1] // 2
++    ang = angles[:, :half]  # duplicated halves: [:, :half] == [:, half:]
++    c, s = torch.cos(ang), torch.sin(ang)
++    cos = torch.cat((c, c), dim=-1).to(dtype)
++    sin = torch.cat((s, s), dim=-1).to(dtype)
++    return (cos.view(1, angles.shape[0], 1, -1), sin.view(1, angles.shape[0], 1, -1))
++
++
++def _rope_split_half_npu(x, cos, sin, rot_dim):
++    """Split-half rope over the first rot_dim channels of x ([1, S, H, D]), one fused kernel."""
++    if rot_dim == x.shape[-1]:
++        return torch_npu.npu_rotary_mul(x, cos, sin, rotary_mode="half")
++    rotated = torch_npu.npu_rotary_mul(x[..., :rot_dim].contiguous(), cos, sin, rotary_mode="half")
++    return torch.cat((rotated, x[..., rot_dim:]), dim=-1)
++
++
++def _rms_rope_split_half_npu(q, k, cos, sin, rot, qw, kw, eps):
++    """q/k per-head RMSNorm + partial split-half rope, out of place.
++
++    W5 owns the rope step (fused npu_rotary_mul). The two F.rms_norm calls below are
++    the norm step W1 owns: swapping them for torch_npu.npu_rms_norm(x, w, eps)[0] is
++    W1's change and is orthogonal to this one.
++    """
++    qn = torch_npu.npu_rms_norm(q, qw, eps)[0]   # W1: fused q/k norm
++    kn = torch_npu.npu_rms_norm(k, kw, eps)[0]
++    return _rope_split_half_npu(qn, cos, sin, rot), _rope_split_half_npu(kn, cos, sin, rot)
+ 
+ 
+ class Attention(nn.Module):
+@@ -142,10 +423,165 @@
+         self.q_norm = operations.RMSNorm(head_dim, eps=eps, dtype=dtype, device=device)
+         self.k_norm = operations.RMSNorm(head_dim, eps=eps, dtype=dtype, device=device)
+         self.out_proj = operations.Linear(inner, hidden, bias=False, dtype=dtype, device=device)
++        self._h3_is_dit_attn = False
++        self._h3_rope_perm128_done = False
++
++    def _load_from_state_dict(self, *args, **kwargs):
++        self._h3_rope_perm128_done = False
++        return super()._load_from_state_dict(*args, **kwargs)
++
++    def _ensure_rope_perm128(self):
++        if self._h3_rope_perm128_done:
++            return
++        inner = self.heads * self.head_dim
++        w = self.qkv_proj.weight
++        if hasattr(w, "_qdata"):
++            qdata = w._qdata
++            if torch_npu is not None and qdata.device.type == "npu":
++                fmt = int(torch_npu.get_npu_format(qdata))
++                if fmt == 29:
++                    raise RuntimeError("H3_DIT_ROPE_PAD128: qkv_proj._qdata already FRACTAL_NZ before permutation")
++            for start in (0, inner):
++                _h3_swap_head_rows(qdata[start : start + inner], self.heads, self.head_dim)
++            scale = getattr(getattr(w, "_params", None), "scale", None)
++            if scale is not None and scale.numel() >= 2 * inner:
++                for start in (0, inner):
++                    _h3_swap_head_rows(scale[start : start + inner], self.heads, self.head_dim)
++        else:
++            wd = w.data
++            for start in (0, inner):
++                _h3_swap_head_rows(wd[start : start + inner], self.heads, self.head_dim)
++        if self.qkv_proj.bias is not None:
++            bd = self.qkv_proj.bias.data
++            for start in (0, inner):
++                _h3_swap_head_rows(bd[start : start + inner], self.heads, self.head_dim)
++        if self.q_norm.weight is not None:
++            _h3_swap_vec128(self.q_norm.weight.data)
++        if self.k_norm.weight is not None:
++            _h3_swap_vec128(self.k_norm.weight.data)
++        self._h3_rope_perm128_done = True
++        _H3_ROPE_PAD128_STATS["perm_layers"] += 1
+ 
+     def forward(self, x, rope_freqs=None, transformer_options={}):
++        global _H3_BNSD_V3_ATEXIT_REG, _H3_FIA_LAYOUT_ATEXIT_REG, _H3_ROPE_PAD128_ATEXIT_REG
++        if not _H3_BNSD_V3_ATEXIT_REG:
++            _H3_BNSD_V3_ATEXIT_REG = True
++            import atexit
++            atexit.register(_h3_bnsd_v3_summary)
++        fia_layout_mode = os.environ.get("H3_DIT_FIA_LAYOUT", "0")
++        if fia_layout_mode != "0" and not _H3_FIA_LAYOUT_ATEXIT_REG:
++            _H3_FIA_LAYOUT_ATEXIT_REG = True
++            import atexit
++            atexit.register(_h3_fia_layout_summary)
++        rope_pad128_mode = os.environ.get("H3_DIT_ROPE_PAD128", "0") == "1"
++        if rope_pad128_mode and not _H3_ROPE_PAD128_ATEXIT_REG:
++            _H3_ROPE_PAD128_ATEXIT_REG = True
++            import atexit
++            atexit.register(_h3_rope_pad128_summary)
++        use_rope_pad128 = (
++            rope_pad128_mode
++            and self._h3_is_dit_attn
++            and fia_layout_mode == "bnsd_v3"
++            and os.environ.get("H3_DIT_FIA", "0") in ("1", "dit_only")
++            and rope_freqs is not None
++            and self.head_dim == 128
++            and isinstance(rope_freqs, tuple)
++            and rope_freqs[0].shape[-1] == 96
++            and not comfy.model_management.in_training
++            and torch_npu is not None
++            and transformer_options.get("sequence_parallel_context") is None
++            and x.device.type == "npu"
++            and x.dtype == torch.bfloat16
++            and not (os.environ.get("H3_PFA_FP16", "0") == "1")
++            and _h3_fia_op() is not None
++            and len(getattr(self.qkv_proj, "weight_function", ())) == 0
++            and len(getattr(self.qkv_proj, "bias_function", ())) == 0
++            and getattr(self.qkv_proj, "pre_quant_scale", None) is None
++        )
++        if use_rope_pad128:
++            self._ensure_rope_perm128()
+         s = x.shape[0]
+         q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
++        if fia_layout_mode in ("bnsd_v3", "bnsd_bsnd"):
++            fia_mode = os.environ.get("H3_DIT_FIA", "0")
++            use_fia_layout = (
++                fia_mode in ("1", "dit_only")
++                and rope_freqs is not None
++                and not comfy.model_management.in_training
++                and torch_npu is not None
++                and transformer_options.get("sequence_parallel_context") is None
++                and h3_pfa_usable(q)
++                and q.dtype == torch.bfloat16
++                and not (os.environ.get("H3_PFA_FP16", "0") == "1")
++                and _h3_fia_op() is not None
++            )
++            if use_fia_layout:
++                qb = q.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
++                kb = k.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
++                vb = v.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
++                qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
++                kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
++                cos, sin = rope_freqs
++                pad128_cs = transformer_options.get("_h3_rope_pad128_cs") if use_rope_pad128 else None
++                if pad128_cs is not None:
++                    cos_b, sin_b = pad128_cs
++                    rot_dim = 128
++                    _H3_ROPE_PAD128_STATS["hits"] += 1
++                else:
++                    cos_b = cos.transpose(1, 2)
++                    sin_b = sin.transpose(1, 2)
++                    rot_dim = cos.shape[-1]
++                qn = torch_npu.npu_rms_norm(qb, qw, self.q_norm.eps)[0]
++                kn = torch_npu.npu_rms_norm(kb, kw, self.k_norm.eps)[0]
++                if rot_dim == self.head_dim:
++                    qn = torch_npu.npu_rotary_mul(qn, cos_b, sin_b, rotary_mode="half")
++                    kn = torch_npu.npu_rotary_mul(kn, cos_b, sin_b, rotary_mode="half")
++                else:
++                    qn[..., :rot_dim] = torch_npu.npu_rotary_mul(
++                        qn[..., :rot_dim].contiguous(), cos_b, sin_b, rotary_mode="half"
++                    )
++                    kn[..., :rot_dim] = torch_npu.npu_rotary_mul(
++                        kn[..., :rot_dim].contiguous(), cos_b, sin_b, rotary_mode="half"
++                    )
++                _H3_FIA_LAYOUT_STATS["layout_hits"] += 1
++                _H3_FIA_STATS["fia_hits"] += 1
++                return self.out_proj(h3_fia_attn_bnsd(qn, kn, vb, s, self.heads, self.head_dim, out_layout=fia_layout_mode))
++            _H3_FIA_LAYOUT_STATS["fallback_hits"] += 1
++        use_bnsd_v3 = (
++            os.environ.get("H3_DIT_BNSD_V3", "0") == "1"
++            and os.environ.get("H3_DIT_FIA", "0") == "0"
++            and rope_freqs is not None
++            and not comfy.model_management.in_training
++            and torch_npu is not None
++            and transformer_options.get("sequence_parallel_context") is None
++            and h3_pfa_usable(q)
++            and not (q.dtype == torch.bfloat16 and os.environ.get("H3_PFA_FP16", "0") == "1")
++        )
++        if use_bnsd_v3:
++            qb = q.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
++            kb = k.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
++            vb = v.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
++            qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
++            kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
++            cos, sin = rope_freqs
++            cos_b = cos.transpose(1, 2)
++            sin_b = sin.transpose(1, 2)
++            rot_dim = cos.shape[-1]
++            qn = torch_npu.npu_rms_norm(qb, qw, self.q_norm.eps)[0]
++            kn = torch_npu.npu_rms_norm(kb, kw, self.k_norm.eps)[0]
++            if rot_dim == self.head_dim:
++                qn = torch_npu.npu_rotary_mul(qn, cos_b, sin_b, rotary_mode="half")
++                kn = torch_npu.npu_rotary_mul(kn, cos_b, sin_b, rotary_mode="half")
++            else:
++                qn[..., :rot_dim] = torch_npu.npu_rotary_mul(
++                    qn[..., :rot_dim].contiguous(), cos_b, sin_b, rotary_mode="half"
++                )
++                kn[..., :rot_dim] = torch_npu.npu_rotary_mul(
++                    kn[..., :rot_dim].contiguous(), cos_b, sin_b, rotary_mode="half"
++                )
++            _H3_BNSD_V3_STATS["bnsd_v3_hits"] += 1
++            return self.out_proj(h3_pfa_attn_bnsd(qn, kn, vb, s, self.heads, self.head_dim))
++        _H3_BNSD_V3_STATS["fallback_hits"] += 1
+         v = v.view(s, self.heads, self.head_dim)
+         if rope_freqs is not None:
+             # fused per-head RMSNorm + partial split-half rope, in place on the qkv buffer
+@@ -153,18 +589,27 @@
+             k = k.view(1, s, self.heads, self.head_dim)
+             qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
+             kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
+-            rot = rope_freqs.shape[-3] * 2
+             if comfy.model_management.in_training:
++                rot = rope_freqs.shape[-3] * 2
+                 q, k = comfy.quant_ops.ck.rms_rope_split_half(
+                     q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
+-            else:
++            elif torch_npu is None:
++                rot = rope_freqs.shape[-3] * 2
+                 comfy.quant_ops.ck.rms_rope_split_half_(
+                     q, k, rope_freqs, qw, kw, epsilon=self.q_norm.eps, rot_dim=rot)
++            else:
++                cos, sin = rope_freqs
++                q, k = _rms_rope_split_half_npu(
++                    q, k, cos, sin, cos.shape[-1], qw, kw, self.q_norm.eps)
+             q = q[0]
+             k = k[0]
+         else:
+             q = self.q_norm(q.view(s, self.heads, self.head_dim))
+             k = self.k_norm(k.view(s, self.heads, self.head_dim))
++        if transformer_options.get("sequence_parallel_context") is None and h3_pfa_usable(q):
++            return self.out_proj(h3_pfa_attn(q, k, v, self.heads, allow_fia=(rope_freqs is not None)))
++        if os.environ.get("H3_DIT_FIA", "0") in ("1", "dit_only"):
++            _H3_FIA_STATS["fallback_hits"] += 1
+         q = q.transpose(0, 1).unsqueeze(0)
+         k = k.transpose(0, 1).unsqueeze(0)
+         v = v.transpose(0, 1).unsqueeze(0)
+@@ -260,6 +705,7 @@
+         self.norm1 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
+         self.norm2 = operations.RMSNorm(hidden, eps=eps, dtype=dtype, device=device)
+         self.attn = Attention(hidden, heads, head_dim, qk_eps, dtype=dtype, device=device, operations=operations)
++        self.attn._h3_is_dit_attn = True
+         self.mlp = MLP(hidden, ffn, dtype=dtype, device=device, operations=operations)
+         self.adaln_proj = AdalnProj(t_dim, hidden, 6, 3, apply_silu=apply_silu,
+                                     dtype=adaln_dtype if adaln_dtype is not None else dtype,
+@@ -632,8 +1078,12 @@
+         else:
+             t_emb = self.time_embedder(t_vals).to(dtype)
+ 
+-        # rotation table computed once per forward, consumed by the kitchen split-half rope
+-        rope_freqs = rope_rotation_table(self.rope_freqs(layout.position_ids, device), dtype)
++        # rotation table computed once per forward, consumed by the split-half rope
++        rope_angles = self.rope_freqs(layout.position_ids, device)
++        if comfy.model_management.in_training or torch_npu is None:
++            rope_freqs = rope_rotation_table(rope_angles, dtype)
++        else:
++            rope_freqs = rope_cos_sin(rope_angles, dtype)
+ 
+         sp_context = transformer_options.get("sequence_parallel_context")
+         if sp_context is not None:
+@@ -642,12 +1092,31 @@
+             start = layout.seq_len * rank // world_size
+             stop = layout.seq_len * (rank + 1) // world_size
+             h = h[start:stop].clone()
+-            rope_freqs = rope_freqs[:, start:stop].clone()
++            if isinstance(rope_freqs, tuple):
++                rope_freqs = tuple(t[:, start:stop].clone() for t in rope_freqs)
++            else:
++                rope_freqs = rope_freqs[:, start:stop].clone()
+             mod_segments = [
+                 (max(a, start) - start, min(b, stop) - start, row)
+                 for a, b, row in mod_segments
+                 if max(a, start) < min(b, stop)
+             ]
++
++        if (
++            os.environ.get("H3_DIT_ROPE_PAD128", "0") == "1"
++            and os.environ.get("H3_DIT_FIA_LAYOUT", "0") == "bnsd_v3"
++            and os.environ.get("H3_DIT_FIA", "0") in ("1", "dit_only")
++            and sp_context is None
++            and isinstance(rope_freqs, tuple)
++            and rope_freqs[0].shape[-1] == 96
++            and not comfy.model_management.in_training
++            and torch_npu is not None
++            and dtype == torch.bfloat16
++            and device.type == "npu"
++            and not (os.environ.get("H3_PFA_FP16", "0") == "1")
++        ):
++            transformer_options = dict(transformer_options)
++            transformer_options["_h3_rope_pad128_cs"] = _h3_rope_pad128_cos_sin(rope_freqs[0], rope_freqs[1])
+ 
+         # blocks
+         patches_replace = transformer_options.get("patches_replace", {})
+@@ -667,6 +1136,34 @@
+                 h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+         if prefetch_queue is not None:
+             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
++        print("[H3_DIT_BNSD_V3] enabled=%s bnsd_v3_hits=%d fallback_hits=%d" % (
++            os.environ.get("H3_DIT_BNSD_V3", "0"),
++            _H3_BNSD_V3_STATS["bnsd_v3_hits"],
++            _H3_BNSD_V3_STATS["fallback_hits"],
++        ), flush=True)
++        if os.environ.get("H3_DIT_FIA", "0") != "0":
++            print("[H3_DIT_FIA] mode=%s fia_hits=%d fallback_hits=%d" % (
++                os.environ.get("H3_DIT_FIA", "0"),
++                _H3_FIA_STATS["fia_hits"],
++                _H3_FIA_STATS["fallback_hits"],
++            ), flush=True)
++        if os.environ.get("H3_DIT_FIA_LAYOUT", "0") != "0":
++            print("[H3_DIT_FIA_LAYOUT] mode=%s layout_hits=%d fallback_hits=%d" % (
++                os.environ.get("H3_DIT_FIA_LAYOUT", "0"),
++                _H3_FIA_LAYOUT_STATS["layout_hits"],
++                _H3_FIA_LAYOUT_STATS["fallback_hits"],
++            ), flush=True)
++        if os.environ.get("H3_DIT_ROPE_PAD128", "0") != "0":
++            print("[H3_DIT_ROPE_PAD128] enabled=%s hits=%d perm_layers=%d" % (
++                os.environ.get("H3_DIT_ROPE_PAD128", "0"),
++                _H3_ROPE_PAD128_STATS["hits"],
++                _H3_ROPE_PAD128_STATS["perm_layers"],
++            ), flush=True)
++        if os.environ.get("H3_DIT_FIA_PERSIST_OUT", "0") == "1":
++            print("[H3_DIT_FIA_PERSIST_OUT] allocs=%d hits=%d" % (
++                _H3_FIA_PERSIST_OUT_STATS["allocs"],
++                _H3_FIA_PERSIST_OUT_STATS["hits"],
++            ), flush=True)
+ 
+         if sp_context is not None:
+             h, = sp_context["coordinator"].exchange(rank, (h,), (0,))

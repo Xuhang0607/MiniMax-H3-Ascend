@@ -1,0 +1,56 @@
+--- a/comfy_extras/nodes_minimax_h3.py
++++ b/comfy_extras/nodes_minimax_h3.py
+@@ -352,11 +352,50 @@
+             raise RuntimeError("Parallel VAE decode requires MultiNPUParallelConfig")
+         devices = list(config["devices"])
+         if len(devices) == 1 or latent.shape[2] <= 1:
+-            comfy.model_management.unload_model_and_clones(model, all_devices=True)
+-            comfy.model_management.soft_empty_cache()
+-            images = vae.decode(latent)
++            import os as _os
++            if _os.environ.get("H3_KEEP_MODEL", "1") != "0":
++                # keep the DiT resident across requests: the unload+empty_cache pair
++                # costs ~2.9 s and the warm re-upload ~1.5 s per request, and the
++                # resident peak is unchanged (measured: 29.1 GiB runtime, 31.5 GiB load).
++                pass
++            else:
++                comfy.model_management.unload_model_and_clones(model, all_devices=True)
++                comfy.model_management.soft_empty_cache()
++            stream_enc = None
++            vae_options = {}
++            if (
++                _os.environ.get("H3_STREAM_ENCODE", "0") == "1"
++                and len(devices) == 1
++                and latent.shape[0] == 1
++                and latent.shape[2] > 1
++                and vae.first_stage_model.__class__.__name__ == "MiniMaxH3VideoVAE"
++            ):
++                from fractions import Fraction
++                from comfy_api.latest._input_impl.video_types import StreamH264Encoder
++                out_shape = vae.first_stage_model.decode_output_shape(latent.shape)
++                fps_val = float(_os.environ.get("H3_STREAM_ENCODE_FPS", "24") or 24)
++                stream_enc = StreamH264Encoder(
++                    fps=Fraction(round(fps_val * 1000), 1000),
++                    width=out_shape[4],
++                    height=out_shape[3],
++                    total_frames=out_shape[2],
++                    codec="h264",
++                    pix_fmt="yuv420p",
++                    options={},
++                )
++                vae_options["on_frames_ready"] = stream_enc.submit_chunk
++            try:
++                images = vae.decode(latent, vae_options=vae_options)
++                if stream_enc is not None:
++                    stream_enc.finish()
++            except BaseException:
++                if stream_enc is not None:
++                    stream_enc.abort()
++                raise
+             if images.ndim == 5:
+                 images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
++            if stream_enc is not None:
++                images._h3_stream_encode = stream_enc
+             return io.NodeOutput(images)
+ 
+         vae_model = vae.first_stage_model

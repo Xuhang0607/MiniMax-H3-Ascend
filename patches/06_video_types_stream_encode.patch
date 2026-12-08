@@ -1,126 +1,67 @@
---- a/comfy/ldm/minimax/vae.py
-+++ b/comfy/ldm/minimax/vae.py
-@@ -710,7 +710,7 @@
-             chunks.append(z[:, :, start:stop, :, :])
-         return chunks
- 
--    def merge_decode_temporal(self, decoded_chunks, output_buffer):
-+    def merge_decode_temporal(self, decoded_chunks, output_buffer, on_frames_ready=None):
-         """Merge raw temporal decoder chunks into a finalized output buffer."""
-         chunk_dec = self.tokens_chunk_size * self.vae_ratio_t
-         split_count = int(self.token_drop > 0) + 1
-@@ -722,8 +722,11 @@
-             part = self._finalize_pixels(part)
-             copy_frames = min(part.shape[2], max(0, output_buffer.shape[2] - write_pos))
-             if copy_frames > 0:
--                output_buffer[:, :, write_pos:write_pos + copy_frames].copy_(part[:, :, :copy_frames])
-+                start_pos = write_pos
-+                output_buffer[:, :, start_pos:start_pos + copy_frames].copy_(part[:, :, :copy_frames])
-                 write_pos += copy_frames
-+                if on_frames_ready is not None:
-+                    on_frames_ready(output_buffer, start_pos, start_pos + copy_frames)
- 
-         for clip_dec in decoded_chunks:
-             for j in range(split_count):
-@@ -743,14 +746,18 @@
-             write_part(dec_overlap)
-         return output_buffer
- 
--    def decode_temporal(self, z, output_buffer=None):
-+    def decode_temporal(self, z, output_buffer=None, on_frames_ready=None):
-         if output_buffer is None:
-             # finalized chunks stream out of VRAM so the full video never sits on the GPU
-             output_buffer = torch.empty(self.decode_output_shape(z.shape), dtype=torch.float32,
-                                         device=comfy.model_management.intermediate_device())
- 
-         chunks = self.prepare_decode_temporal(z)
--        return self.merge_decode_temporal((self._adaptive_decode(chunk) for chunk in chunks), output_buffer)
-+        return self.merge_decode_temporal(
-+            (self._adaptive_decode(chunk) for chunk in chunks),
-+            output_buffer,
-+            on_frames_ready=on_frames_ready,
-+        )
- 
- 
-     def encode(self, x, device=None):
-@@ -779,7 +786,7 @@
-     def decode_tiled(self, z, **kwargs):
-         return self.decode(z)
- 
--    def decode(self, z, output_buffer=None):
-+    def decode(self, z, output_buffer=None, on_frames_ready=None):
-         # z: [B, 24, T_lat, H_lat, W_lat] normalized latents -> float32 pixels [B, 3, T, H, W] in [0, 1]
-         h0, f0 = _PFA_STATS[0], _PFA_STATS[1]
-         try:
-@@ -793,7 +800,7 @@
-                     return dec
-                 output_buffer.copy_(dec)
-                 return output_buffer
--            return self.decode_temporal(z, output_buffer)
-+            return self.decode_temporal(z, output_buffer, on_frames_ready=on_frames_ready)
-         finally:
-             dh = _PFA_STATS[0] - h0
-             df = _PFA_STATS[1] - f0
---- a/comfy_extras/nodes_minimax_h3.py
-+++ b/comfy_extras/nodes_minimax_h3.py
-@@ -361,9 +361,41 @@
-             else:
-                 comfy.model_management.unload_model_and_clones(model, all_devices=True)
-                 comfy.model_management.soft_empty_cache()
--            images = vae.decode(latent)
-+            stream_enc = None
-+            vae_options = {}
-+            if (
-+                _os.environ.get("H3_STREAM_ENCODE", "0") == "1"
-+                and len(devices) == 1
-+                and latent.shape[0] == 1
-+                and latent.shape[2] > 1
-+                and vae.first_stage_model.__class__.__name__ == "MiniMaxH3VideoVAE"
-+            ):
-+                from fractions import Fraction
-+                from comfy_api.latest._input_impl.video_types import StreamH264Encoder
-+                out_shape = vae.first_stage_model.decode_output_shape(latent.shape)
-+                fps_val = float(_os.environ.get("H3_STREAM_ENCODE_FPS", "24") or 24)
-+                stream_enc = StreamH264Encoder(
-+                    fps=Fraction(round(fps_val * 1000), 1000),
-+                    width=out_shape[4],
-+                    height=out_shape[3],
-+                    total_frames=out_shape[2],
-+                    codec="h264",
-+                    pix_fmt="yuv420p",
-+                    options={},
-+                )
-+                vae_options["on_frames_ready"] = stream_enc.submit_chunk
-+            try:
-+                images = vae.decode(latent, vae_options=vae_options)
-+                if stream_enc is not None:
-+                    stream_enc.finish()
-+            except BaseException:
-+                if stream_enc is not None:
-+                    stream_enc.abort()
-+                raise
-             if images.ndim == 5:
-                 images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
-+            if stream_enc is not None:
-+                images._h3_stream_encode = stream_enc
-             return io.NodeOutput(images)
- 
-         vae_model = vae.first_stage_model
 --- a/comfy_api/latest/_input_impl/video_types.py
 +++ b/comfy_api/latest/_input_impl/video_types.py
-@@ -11,6 +11,8 @@
+@@ -11,6 +11,9 @@
  import numpy as np
  import math
  import os
 +import queue
 +import threading
- import time
++import time
  import torch
  from .._util import VideoContainer, VideoCodec, VideoComponents
-@@ -859,6 +861,149 @@
-         logging.debug("bulk frame conversion unavailable, using the per-frame path", exc_info=True)
-         return None
+ import logging
+@@ -810,6 +813,197 @@
+         return trimmed
  
+ 
++# W3: one batched conversion of the whole frame stack instead of a per-frame
++# (mul + clamp + byte + .cpu() + numpy) ladder -- same arithmetic, same pixels, only
++# the per-frame allocation/sync churn goes away. 0 = convert the whole stack in one
++# go (best measured); >0 keeps the transient copy bounded on very long clips;
++# <0 disables the bulk path entirely (runtime rollback, no file edit needed).
++_BULK_U8_FRAMES = int(os.environ.get("H3_ENCODE_BULK_FRAMES", "0") or 0)
++_CONTIG_U8_STATS = {"contig_u8_hits": 0, "fallback_hits": 0}
++
++
++def _bulk_u8_frames(images) -> "np.ndarray | None":
++    """[T,H,W,C] float tensor (CPU or accelerator) -> uint8 numpy [T,H,W,3], batched.
++
++    Returns None when the input is not a plain 4-D float tensor; the caller then
++    keeps the original per-frame path.
++    """
++    try:
++        if _BULK_U8_FRAMES < 0 or not isinstance(images, torch.Tensor) or images.ndim != 4:
++            return None
++        t, h, w, c = images.shape
++        if c < 3:
++            return None
++        step = _BULK_U8_FRAMES
++        if step <= 0 or step > t:
++            step = t
++        use_contig = os.environ.get("H3_ENCODE_CONTIG_U8", "0") == "1"
++        t0 = time.perf_counter()
++        out = None
++        if use_contig and step == t:
++            cf = images[..., :3].permute(3, 0, 1, 2)
++            if cf.is_contiguous():
++                u8_cf = (cf * 255).clamp_(0, 255).byte()
++                out = u8_cf.permute(1, 2, 3, 0).contiguous().cpu().numpy()
++                _CONTIG_U8_STATS["contig_u8_hits"] += 1
++        if out is None:
++            _CONTIG_U8_STATS["fallback_hits"] += 1
++            out = np.empty((t, h, w, 3), dtype=np.uint8)
++            for s in range(0, t, step):
++                e = min(s + step, t)
++                out[s:e] = (images[s:e, ..., :3] * 255).clamp_(0, 255).byte().cpu().numpy()
++        dt_ms = (time.perf_counter() - t0) * 1000.0
++        hits = _CONTIG_U8_STATS["contig_u8_hits"]
++        fb = _CONTIG_U8_STATS["fallback_hits"]
++        print(f"[H3_ENCODE_CONTIG_U8] enabled={int(use_contig)} contig_u8_hits={hits} fallback_hits={fb} bulk_u8_ms={dt_ms:.2f}", flush=True)
++        return out
++    except Exception:
++        logging.debug("bulk frame conversion unavailable, using the per-frame path", exc_info=True)
++        return None
++
 +
 +class StreamH264Encoder:
 +    """Background H.264 encoder fed by finalized VAE temporal chunks."""
@@ -267,7 +208,7 @@
  class VideoFromComponents(VideoInput):
      """
      Class representing video input from tensors.
-@@ -894,6 +1039,19 @@
+@@ -845,6 +1039,19 @@
          if bit_depth is None:
              bit_depth = self.__bit_depth
          is_10bit = bit_depth >= 10
@@ -287,7 +228,7 @@
          with av.open(path, **open_kwargs) as output:
              # Add metadata before writing any streams
              if metadata is not None:
-@@ -907,8 +1065,9 @@
+@@ -858,8 +1065,9 @@
              video_stream.width = self.__components.images.shape[2]
              video_stream.height = self.__components.images.shape[1]
              video_stream.pix_fmt = pix_fmt
@@ -298,25 +239,21 @@
  
              # Create an audio stream
              audio_sample_rate = 1
-@@ -920,34 +1079,79 @@
+@@ -871,31 +1079,79 @@
                  layout = {1: 'mono', 2: 'stereo', 6: '5.1'}.get(waveform.shape[0], 'stereo')
                  audio_stream = output.add_stream('aac', rate=audio_sample_rate, layout=layout)
  
 -            # Encode video
--            bulk_u8 = _bulk_u8_frames(self.__components.images) if not is_10bit else None
 -            for i, frame in enumerate(self.__components.images):
 -                if is_10bit:
 -                    # 16-bit RGB keeps float precision through the conversion to 10-bit YUV.
 -                    img = (frame.float() * 65535).clamp(0, 65535).cpu().numpy().astype(np.uint16)  # shape: (H, W, 3)
 -                    frame = av.VideoFrame.from_ndarray(img, format="rgb48le")
--                elif bulk_u8 is not None:
--                    frame = av.VideoFrame.from_ndarray(np.ascontiguousarray(bulk_u8[i]), format='rgb24')
 -                else:
 -                    img = (frame * 255).clamp(0, 255).byte().cpu().numpy() # shape: (H, W, 3)
 -                    frame = av.VideoFrame.from_ndarray(img, format='rgb24')
 -                frame = frame.reformat(format=pix_fmt)
 -                packet = video_stream.encode(frame)
--                output.mux(packet)
 +            if stream_enc is not None:
 +                try:
 +                    if not stream_enc.matches(
@@ -371,6 +308,10 @@
 +                    frame = frame.reformat(format=pix_fmt)
 +                    packet = video_stream.encode(frame)
 +                    output.mux(packet)
++
++                # Flush video
++                packet = video_stream.encode(None)
+                 output.mux(packet)
  
 -            # Flush video
 -            packet = video_stream.encode(None)
@@ -381,10 +322,7 @@
 -                frame.sample_rate = audio_sample_rate
 -                frame.pts = 0
 -                output.mux(audio_stream.encode(frame))
-+                # Flush video
-+                packet = video_stream.encode(None)
-+                output.mux(packet)
- 
+-
 -                # Flush encoder
 -                output.mux(audio_stream.encode(None))
 +                if audio_stream and self.__components.audio:
