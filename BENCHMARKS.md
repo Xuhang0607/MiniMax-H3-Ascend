@@ -3,7 +3,7 @@
 > **Workload Preconditions**: `8× Ascend 910B4 (32 GiB HBM/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode & disk write** · DP8 with 12 NUMA-pinned CPU cores/card.  
 > **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the **Production Standard-Prompt Benchmark** (`Before` vs. `After`: `1,101.52 clips/h`), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`Before` vs. `After`: `430.73 → 1,093.73 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
 
-![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_1205_before_after.png)
+![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_before_after.png)
 
 ---
 

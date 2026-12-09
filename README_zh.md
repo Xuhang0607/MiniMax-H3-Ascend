@@ -4,7 +4,7 @@
 
 完整开源 **MiniMax-H3**（`864×480`、107 帧 @ 24 fps、4 步 Turbo LoRA 音画联合生成）在 **8×Ascend 910B4（32 GiB HBM/卡，CANN 8.5.0）** 上的 **`Before`（原生基线）→ `After`（完整优化）** 源码实现、统一补丁集、运行配置、质量门禁与 8 卡实测基准。
 
-![Before vs. After 画质对比（4× 最近邻局部放大）](frames/compare_1205_before_after.png)
+![Before vs. After 画质对比（4× 最近邻局部放大）](frames/compare_before_after.png)
 
 > **核心实测（`Before` → `After`）**
 > - **生产基准（标准提示词，`Before` vs. `After`）**：后 40 热条落盘吞吐 **`435.6` → `1,101.52 条/h`**（跨会话累计提速 **`2.529×`**；公式稳态 **`1,153.12 条/h`** [`2.556×`]；单条中位耗时 **`63.85 s` → `24.9757 s`**，`T_denoise = 20.1076 s`；7 卡进入 `24.85–25.07 s`、NPU 6 `25.71 s` 为 DP8 同步栅栏；8 卡 Peak HBM **`30,354 MiB`**；热态慢步 **`0/120`**；**`48/48` H.264 与 WAV PCM MD5 逐字节一致**）。
@@ -19,10 +19,10 @@
 以下两段视频为同会话 8 卡实测 `NPU 0` 原始产出（与上方 4× 放大对比图严格一致；`PSNR = 34.467 dB`、`SSIM = 0.9286`、双向锐度 `100.46%`、音频 `PSNR = 41.644 dB / 频带余弦 0.9959`，`qgate CONDITIONAL [exit 0]`）：
 
 #### Before — 原生基线（`0.7508 MB` · `v:0 1.202 Mbps` · `SHA-256 981e9750fc0f`）
-视频：[videos/before_1205.mp4](videos/before_1205.mp4) · 无损关键帧：[f000](frames/before_1205_f000.png) · [f054](frames/before_1205_f054.png) · [f064](frames/before_1205_f064.png)
+视频：[videos/before.mp4](videos/before.mp4) · 无损关键帧：[f000](frames/before_f000.png) · [f054](frames/before_f054.png) · [f064](frames/before_f064.png)
 
 #### After — 完整优化（`0.7849 MB` · `v:0 1.264 Mbps` · `SHA-256 506c3c9a5da8`）
-视频：[videos/after_1205.mp4](videos/after_1205.mp4) · 无损关键帧：[f000](frames/after_1205_f000.png) · [f054](frames/after_1205_f054.png) · [f064](frames/after_1205_f064.png)
+视频：[videos/after.mp4](videos/after.mp4) · 无损关键帧：[f000](frames/after_f000.png) · [f054](frames/after_f054.png) · [f064](frames/after_f064.png)
 
 ### 评测提示词与首尾帧输入（`AV-SYNC-PROBE`）
 
@@ -201,8 +201,8 @@ python3 /path/to/repo/scripts/qgate.py selftest
 │   └── summary.json                           # 脱敏后的机器可读 Before vs. After 完整评测数据
 ├── frames/
 │   ├── compare_1205_before_after.png          # Before vs. After 双栏 4× 最近邻局部放大对比图
-│   └── {before,after}_1205_f{000,054,064}.png
+│   └── {before,after}_f{000,054,064}.png
 └── videos/
-    ├── before_1205.mp4                        # Before（基线）样片
-    └── after_1205.mp4                         # After（完整优化）样片
+    ├── before.mp4                        # Before（基线）样片
+    └── after.mp4                         # After（完整优化）样片
 ```

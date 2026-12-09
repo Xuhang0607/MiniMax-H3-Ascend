@@ -1009,10 +1009,10 @@
       }
     },
     "compare_before_after_image_meta": {
-      "file": "frames/compare_1205_before_after.png",
+      "file": "frames/compare_before_after.png",
       "source_frames": [
-        "frames/before_1205_f054.png",
-        "frames/after_1205_f054.png"
+        "frames/before_f054.png",
+        "frames/after_f054.png"
       ],
       "crop_box": [
         368,
