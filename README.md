@@ -6,9 +6,9 @@ Complete source code, unified **Before → After** patches, runtime configuratio
 
 ![Before vs. After Visual Comparison (seed=1202, 4x Nearest-Neighbor Crop)](frames/compare_1202_before_after.png)
 
-> **Key Results (`Before` Baseline → `After` Full Optimization, Sealed `6E-D-CLEAN+P15`)**
-> - **Production Benchmark (Standard Prompt, Complete 8-File Optimization + Custom Ascend C Kernel)**: Post-40 hot throughput **`435.6` → `1,101.52 clips/h`** (**`2.529×`** cumulative speedup; formula steady-state **`1,153.12 clips/h`** [`2.556×`]; median latency **`63.85 s` → `24.9757 s/clip`**, `T_denoise = 20.1076 s`; 7 cards at `24.85–25.07 s` with NPU 6 at `25.71 s` DP8 sync barrier; 8-card peak HBM **`30,354 MiB`**; **`0/120`** slow steps; **`9,600/9,600`** kernel hits / `0` fallbacks; **`48/48` bit-identical H.264 & WAV PCM MD5s** vs. pre-P15).
-> - **Public Playable Showcase (`AV-SYNC-PROBE`, Same-Session 8-Card Run)**: Post-40 hot throughput **`432.51` → `1,042.90 clips/h`** (**`2.411×`**; peak HBM **`31,707` → `30,401 MiB`**, `-1,306 MiB`; **`0/120`** slow steps; *captured prior to AudioVAE Polyphase and the custom Ascend C `b2_qkv_norm_rope` kernel, both of which preserve `48/48` bit-identical H.264 & WAV PCM output while cutting Audio VAE `1.10 s → 0.28–0.30 s` and DiT `T_denoise` `20.88 s → 20.11 s`*).
+> **Key Results (`Before` → `After`)**
+> - **Production Benchmark (Standard Prompt, `Before` vs. `After`)**: Post-40 hot throughput **`435.6` → `1,101.52 clips/h`** (**`2.529×`** cumulative speedup; formula steady-state **`1,153.12 clips/h`** [`2.556×`]; median latency **`63.85 s` → `24.9757 s/clip`**, `T_denoise = 20.1076 s`; 7 cards at `24.85–25.07 s` with NPU 6 at `25.71 s` DP8 sync barrier; 8-card peak HBM **`30,354 MiB`**; **`0/120`** slow steps; **`48/48` bit-identical H.264 & WAV PCM MD5s** vs. pre-P15).
+> - **Public Playable Showcase (`AV-SYNC-PROBE`, Same-Session 8-Card `Before` vs. `After`, 96 Clips)**: Post-40 hot throughput **`430.73` → `1,093.73 clips/h`** (**`2.539×`**, `+153.92%`; formula steady-state **`1,147.42 clips/h`**, **`2.579×`**; median latency **`64.7212 s` → `25.0998 s/clip`**; peak HBM **`31,707` → `30,403 MiB`**, `-1,304 MiB`; **`0/120`** slow steps; **`8/8` cards bit-identical H.264 & WAV PCM MD5s** matching the playable clips in `videos/`).
 > - **Workload Scope**: `8× Ascend 910B4 (32 GiB/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode and disk write**.
 > - **Prompt-Switch & Dynamic `S` Memory Safety (Single-Card NPU 1 Stress Test)**: Switching prompts triggers full DiT offload and **`25.9 GB` (`25,883.83 MB`) Qwen3-VL text-encoder reload** — **`0 OOM`** across repeated switches and dynamic `S` (`310→160→310`), with hot `measure` peak HBM dropping by **`-618.9 ~ -828.8 MiB`** (`25,772.6–25,773.0 MiB` vs. `26,601.8 MiB`) and immediate recovery to **`24.8188 s`** (`0` slow steps) on the next cached round.
 
@@ -44,7 +44,7 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
 
 ## 2. Engineering Architecture — Complete `Before → After` Changes
 
-Every optimization from the unmodified upstream baseline (`63.85–64.12 s/clip`) to the final sealed build (`24.9757 s/clip`) is shipped in [src/](src/), [patches/](patches/), and [ascendc/b2_qkv_norm_rope/](ascendc/b2_qkv_norm_rope/), controlled via environment flags (see [configs/optimized.env](configs/optimized.env)) while keeping clean native `tile_size=256` defaults:
+Every optimization from `Before` (`63.85–64.72 s/clip`) to `After` (`24.98–25.10 s/clip`) is shipped in [src/](src/), [patches/](patches/), and [ascendc/b2_qkv_norm_rope/](ascendc/b2_qkv_norm_rope/), controlled via environment flags (see [configs/optimized.env](configs/optimized.env)) while keeping clean native `tile_size=256` defaults:
 
 1. **DiT NPU Operator Fusion, INT8 Quantization, Fused Attention & Custom Ascend C Kernel (`model.py`, `ops.py`, `ascendc/b2_qkv_norm_rope/`)**:
    - **Ascend NPU Fused Primitives (enabled by default in code)**: Replaces unfused PyTorch ops with `torch_npu.npu_rms_norm`, `torch_npu.npu_swiglu` (`_NpuFusedActivations`), `torch_npu.npu_rotary_mul` (3D/1D RoPE), and `torch_npu.npu_prompt_flash_attention` (`H3_PFA=1` fallback path).
@@ -109,9 +109,9 @@ python3 /path/to/repo/scripts/qgate.py selftest
 
 ## 4. 8-Card Benchmarks (`Before` vs. `After`)
 
-To prevent cross-prompt mixing, the **Final Production Benchmark (Standard Prompt)** and the **Public Playable Showcase (`AV-SYNC-PROBE`)** are reported separately below. Full NPU 0–7 per-card telemetry, `ffprobe` audits, `qgate` results, and MD5 checksums are in [BENCHMARKS.md](BENCHMARKS.md) and [data/summary.json](data/summary.json).
+To prevent cross-prompt mixing, the **Production Benchmark (Standard Prompt)** and the **Public Playable Showcase (`AV-SYNC-PROBE`, Same-Session `Before` vs. `After`)** are reported separately below. Full NPU 0–7 per-card telemetry, `ffprobe` audits, `qgate` results, and MD5 checksums are in [BENCHMARKS.md](BENCHMARKS.md) and [data/summary.json](data/summary.json).
 
-### 4.1 Production Benchmark — Standard Prompt (Final Sealed After: `6E-D-CLEAN+P15`, incl. Ascend C Kernel)
+### 4.1 Production Benchmark — Standard Prompt (`Before` vs. `After`)
 
 | Metric | Before (Baseline) | **After (Full Optimization)** | Speedup / Delta |
 |---|---:|---:|---:|
@@ -127,21 +127,21 @@ To prevent cross-prompt mixing, the **Final Production Benchmark (Standard Promp
 | Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,110.2` / `2,713.7 W`** | — |
 | Quality & Zero-Loss MD5 | Clean (`grid16 1.250–1.258`) | **`33.63–35.05 dB` / SSIM `0.916–0.936` / `grid16 1.248–1.258`** | **`100% 0-ULP`** (`107.57M` elems) + **`48/48` bit-identical MD5** |
 
-### 4.2 Public Playable Showcase — `AV-SYNC-PROBE` (Same-Session 8-Card Run, 96 Clips)
+### 4.2 Public Playable Showcase — `AV-SYNC-PROBE` (Same-Session 8-Card `Before` vs. `After`, 96 Clips)
 
-*Note: This same-session 8-card showcase (`48 Before + 48 After`) was recorded prior to enabling `H3_AVAE_POLYPHASE=1`; adding `H3_AVAE_POLYPHASE=1` preserves bit-identical H.264 & WAV PCM output while reducing Audio VAE (`node 121`) from `1.10 s → 0.30 s`.*
+*All 96 clips (`48 Before + 48 After`) were executed sequentially in the same session on 8× Ascend 910B4 (`After` with full `configs/optimized.env` incl. AudioVAE Polyphase and custom Ascend C `b2_qkv_norm_rope`), producing `8/8` bit-identical H.264 & WAV PCM MD5s matching `videos/`.*
 
-| Metric | Before (Baseline) | **After (Optimized)** | After vs. Before |
+| Metric | Before | **After** | After vs. Before |
 |---|---:|---:|---:|
-| ① `warm0` Cold-Start Wall (8 clips) | `91.3 s` | **`63.6 s`** | `-27.7 s` |
-| ② **Post-40 Hot Wall (incl. MP4 disk write)** | `332.937 s` | **`138.076 s`** | **`-194.861 s`** |
-| ② **Post-40 Hot Throughput (`clips/h`, `T_cond=0`)** | `432.51` | **`1,042.90`** | **`2.411×` (`+141.13%`)** |
-| ③ All-48 Throughput incl. Cold Start (`clips/h`) | `407.32` | **`856.82`** | **`2.104×` (`+110.36%`)** |
-| ④ Formula Steady-State (`8×3600 / med_Total`) | `449.17` | **`1,078.74`** | **`2.402×` (`+140.16%`)** |
-| Single-Clip Hot Median (`Total` / `T_denoise` / `122` VVAE / `T_encode`) | `64.12` / `41.90` / `18.64` / `2.39 s` | **`26.70` / `20.99` / `4.18` / `0.49 s`** | **`-37.42 s`** (`paired -37.39 s`) |
-| 8-Card Peak HBM Device (`MiB`) | `31,707` | **`30,401`** | **`-1,306 MiB`** |
+| ① `warm0` Cold-Start Wall (8 clips) | `92.2 s` | **`64.2 s`** | `-28.0 s` (`-30.37%`) |
+| ② **Post-40 Hot Wall (incl. MP4 disk write)** | `334.319 s` | **`131.66 s`** | **`-202.659 s`** (`5/5` round wins) |
+| ② **Post-40 Hot Throughput (`clips/h`, `T_cond=0`)** | `430.73` | **`1,093.73`** | **`2.539×` (`+153.92%`)** |
+| ③ All-48 Throughput incl. Cold Start (`clips/h`) | `405.14` | **`882.26`** (`195.86 s`) | **`2.178×` (`+117.77%`)** |
+| ④ Formula Steady-State (`8×3600 / med_Total`) | `444.99` | **`1,147.42`** | **`2.579×` (`+157.85%`)** |
+| Single-Clip Hot Median (`Total` / `T_denoise` / `122` VVAE / `121` AVAE / `T_encode`) | `64.72` / `42.08` / `18.99` / `1.24` / `2.38 s` | **`25.10` / `20.21` / `4.20` / `0.28` / `0.49 s`** | **`-39.62 s`** (`paired -39.52 s`) |
+| 8-Card Peak HBM Device (`MiB`) | `31,707` | **`30,403`** | **`-1,304 MiB`** |
 | Hot Slow Steps (`s24 > med + 0.35 s`) | `0/120` (`0.00%`) | **`0/120` (`0.00%`)** | Zero regressions |
-| Median MP4 Size / `v:0` Bitrate (`x264 crf=23.0`) | `0.8322 MB` / `1.348 Mbps` | **`0.8215 MB` / `1.329 Mbps`** | Matches baseline |
+| Median MP4 Size / `v:0` Bitrate (`x264 crf=23.0`) | `0.8322 MB` / `1.348 Mbps` | **`0.8215 MB` / `1.329 Mbps`** | Matches Before |
 | `qgate.py` Visual, `grid16`, Sharpness & Audio (`1201–1203`) | Reference | **`3/3 PASS`** (`grid16 1.21–1.25`, `99.3%–102.6%`) | `CONDITIONAL (exit 0)` *(offline missing optional `lpips/fvd/vbench`)* |
 
 ---

@@ -1,20 +1,20 @@
 # MiniMax-H3 on 8× Ascend 910B4 (CANN 8.5.0) — Complete Benchmark Tables (`Before` vs. `After`)
 
 > **Workload Preconditions**: `8× Ascend 910B4 (32 GiB HBM/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode & disk write** · DP8 with 12 NUMA-pinned CPU cores/card.  
-> **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the final sealed **Production Standard-Prompt Benchmark** (`6E-D-CLEAN+P15`, `1,101.52 clips/h`, all 8 modified files + custom Ascend C `b2_qkv_norm_rope` kernel), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`432.51 → 1,042.90 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
+> **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the **Production Standard-Prompt Benchmark** (`Before` vs. `After`: `1,101.52 clips/h`), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`Before` vs. `After`: `430.73 → 1,093.73 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
 
 ![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_1202_before_after.png)
 
 ---
 
-## 1. Final Sealed Production Benchmark — Standard Prompt (`Before` vs. `After: 6E-D-CLEAN+P15`)
+## 1. Production Benchmark — Standard Prompt (`Before` vs. `After`)
 
 - **Prompt SHA-1 Prefix**: `7822b44d2217` · **Sample Structure**: `8 cards × 6 rounds = 48 clips` (1 warmup round + 5 hot measurement rounds = 40 hot clips).
 - **Patch 15 (`H3_DIT_FUSED_QKV_ROPE=1`) Same-Session A/B Verification (`P14 → +P15`)**: Enabling the custom Ascend C `b2_qkv_norm_rope` kernel (`100.00000% 0-ULP` over `107.57M` elements, `0 diff`) lifted post-40 hot throughput from `1,084.48 → 1,101.52 clips/h` (`+1.57%`, `5/5` round wins), formula steady-state from `1,120.10 → 1,153.12 clips/h` (`+2.95%`), and cut `T_denoise` from `20.8830 → 20.1076 s` (`-3.71%`) with **`9,600/9,600` hits / `0` fallbacks** and **`48/48` bit-identical H.264 raw stream & WAV PCM MD5s**.
 
 ### 1.1 Four-Caliber Throughput & Single-Item Breakdown
 
-| Metric / Caliber | Before (Baseline, native `tile=256`) | **After (`6E-D-CLEAN+P15`)** | Speedup / Delta |
+| Metric / Caliber | Before (native `tile=256`) | **After** | Speedup / Delta |
 |---|---:|---:|---:|
 | ① `warm0` Cold-Start Wall (8 clips) | — | **`63.0 s`** | — |
 | ② **Post-40 Hot Wall (disk-saved)** | — | **`130.729 s`** | `round0–4`: `25.7 / 26.0 / 26.3 / 26.4 / 26.3 s` |
@@ -34,7 +34,7 @@
 | Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,110.2` / `2,713.7 W`** | — |
 | Media `ffprobe` (`864×480 / 107f / 24fps / crf=23.0 / AAC 32k 2ch`) | Clean | **`48/48 PASS`** | Size med `0.6626 MB`, `v:0` med `1.044 Mbps` |
 
-### 1.2 NPU 0–7 Per-Card Telemetry (Production Final After: `6E-D-CLEAN+P15`)
+### 1.2 NPU 0–7 Per-Card Telemetry (Production `After`)
 
 *Note: 7 cards (NPU 0–5, 7) entered the `24.85–25.07 s` band, while NPU 6 (`25.7111 s`) acts as the DP8 synchronous barrier.*
 
@@ -56,54 +56,54 @@
 
 ---
 
-## 2. Public Playable Showcase (`AV-SYNC-PROBE`) — Same-Session 8-Card Comparison (`96` Clips)
+## 2. Public Playable Showcase (`AV-SYNC-PROBE`) — Same-Session 8-Card `Before` vs. `After` (`96` Clips)
 
-> All 96 clips (`48 Before + 48 After`) ran sequentially inside the same CANN 8.5.0 container with NPU 0–7 idle checks between runs. Recorded prior to `H3_AVAE_POLYPHASE=1` (whose rewrite is bit-identical on H.264 & WAV PCM while cutting Audio VAE `1.10 s → 0.30 s`).
+> All 96 clips (`48 Before + 48 After`) ran sequentially inside the same CANN 8.5.0 container with NPU 0–7 idle checks between runs (`After` with full `configs/optimized.env` incl. AudioVAE Polyphase and custom Ascend C `b2_qkv_norm_rope`, `0` fallbacks).
 
 ### 2.1 Four-Caliber Throughput Comparison
 
-| Caliber / Metric | Before (Baseline) | **After (Optimized)** | **After vs. Before** |
+| Caliber / Metric | Before | **After** | **After vs. Before** |
 |---|---:|---:|---:|
-| ① `warm0` Cold-Start Wall (8 clips) | `91.3 s` | **`63.6 s`** | `-27.7 s` |
-| ② **Post-40 Hot Wall (disk-saved)** | `332.937 s` | **`138.076 s`** | **`-194.861 s`** |
-| ② **Post-40 Hot Throughput (`clips/h`)** | `432.51` | **`1,042.90`** | **`2.411×` (`+141.13%`)** |
-| ③ All-48 Wall incl. Cold Start | `424.237 s` | **`201.676 s`** | `-222.561 s` |
-| ③ All-48 Throughput incl. Cold (`clips/h`) | `407.32` | **`856.82`** | **`2.104×` (`+110.36%`)** |
-| ④ Formula Steady-State (`8×3600 / med_Total`) | `449.17` | **`1,078.74`** | **`2.402×` (`+140.16%`)** |
-| 8-Card Peak HBM Device (`MiB`) | `31,707` | **`30,401`** | **`-1,306 MiB`** |
+| ① `warm0` Cold-Start Wall (8 clips) | `92.2 s` | **`64.2 s`** | `-28.0 s` (`-30.37%`) |
+| ② **Post-40 Hot Wall (disk-saved)** | `334.319 s` | **`131.66 s`** | **`-202.659 s`** (`5/5` round wins) |
+| ② **Post-40 Hot Throughput (`clips/h`)** | `430.73` | **`1,093.73`** | **`2.539×` (`+153.92%`)** |
+| ③ All-48 Wall incl. Cold Start | `426.519 s` | **`195.86 s`** | `-230.659 s` |
+| ③ All-48 Throughput incl. Cold (`clips/h`) | `405.14` | **`882.26`** | **`2.178×` (`+117.77%`)** |
+| ④ Formula Steady-State (`8×3600 / med_Total`) | `444.99` | **`1,147.42`** | **`2.579×` (`+157.85%`)** |
+| 8-Card Peak HBM Device (`MiB`) | `31,707` | **`30,403`** | **`-1,304 MiB`** |
 | Hot Slow Steps (`s24 > med + 0.35 s`) | `0/120` (`0.00%`) | **`0/120` (`0.00%`)** | Zero regressions |
-| Whole-Machine 8-Card Power Mean / Peak (`W`) | `1,624.7` / `2,156.1` | **`2,075.4` / `2,691.5`** | — |
+| Whole-Machine 8-Card Power Mean / Peak (`W`) | `1,616.2` / `2,182.2` | **`2,096.0` / `2,728.0`** | — |
 
 - **Per-round hot wall (`round0–4`)**:
-  - Before: `66.6 / 66.1 / 66.7 / 66.9 / 66.6 s`
-  - After: **`27.3 / 27.5 / 27.8 / 27.7 / 27.7 s`**
+  - Before: `66.2 / 69.6 / 66.1 / 66.1 / 66.3 s`
+  - After: **`25.9 / 26.3 / 26.5 / 26.5 / 26.5 s`**
 
 ### 2.2 Post-40 Hot Single-Item Latency Breakdown (Medians & Paired Median Δ)
 
 | Stage Metric (`s`) | Before Med | **After Med** | After vs. Before (`Δmed` / `paired Δ`) |
 |---|---:|---:|---:|
-| `Total` (`t_total_server_s`) | `64.1189` | **`26.6978`** | `-37.4211` / `-37.3888` |
-| `T_e2e(sum4)` | `61.7271` | **`26.2017`** | `-35.5255` / `-35.4849` |
-| `T_denoise` | `41.8977` | **`20.9859`** | `-20.9118` / `-20.9430` |
-| `T_vae` (`121+122`) | `19.8674` | **`5.2596`** | `-14.6078` / `-14.6054` |
-| ↳ `121` (Audio VAE, pre-polyphase) | `1.2379` | **`1.0988`** | `-0.1391` / `-0.1562` *(drops to `~0.30 s` with `H3_AVAE_POLYPHASE=1`)* |
-| ↳ `122` (Video VAE) | `18.6350` | **`4.1769`** | `-14.4580` / `-14.4462` |
-| `T_encode` | `2.3891` | **`0.4879`** | `-1.9012` / `-1.9439` |
+| `Total` (`t_total_server_s`) | `64.7212` | **`25.0998`** | `-39.6214` / `-39.5225` |
+| `T_e2e(sum4)` | `62.3023` | **`24.6131`** | `-37.6891` / `-37.5516` |
+| `T_denoise` | `42.0755` | **`20.2127`** | `-21.8628` / `-21.7220` |
+| `T_vae` (`121+122`) | `20.2105` | **`4.4494`** | `-15.7611` / `-15.8107` |
+| ↳ `121` (Audio VAE, polyphase `groups=C`) | `1.2406` | **`0.2774`** | `-0.9632` / `-0.9976` |
+| ↳ `122` (Video VAE, `tile=256 / ov=32 / B=2`) | `18.9868` | **`4.1986`** | `-14.7883` / `-14.7794` |
+| `T_encode` | `2.3829` | **`0.4890`** | `-1.8939` / `-1.9424` |
 
 ### 2.3 NPU 0–7 Per-Card Telemetry (`AV-SYNC-PROBE`)
 
-- Slow-step threshold (`med_s24 + 0.35 s`): Before `med=9.7598 s` (`0/120`) | After `med=5.2069 s` (`0/120`).
+- Slow-step threshold (`med_s24 + 0.35 s`): Before `med=9.7678 s` (`0/120`) | After `med=5.0080 s` (`0/120`).
 
 | Card | Before `med/max Total` / `s24 slow` / Peak HBM | **After `med/max Total` / Spread / `s24 slow` / Peak HBM / Active Power** |
 |---:|---|---|
-| NPU 0 | `63.934/63.948 s` · `0/15` · `31,707 MiB` | **`26.757/26.841 s`** · `Δ0.193 s` · **`0/15`** · **`30,401 MiB`** · `307.1 W` |
-| NPU 1 | `63.677/63.812 s` · `0/15` · `31,643 MiB` | **`26.646/26.698 s`** · `Δ0.159 s` · **`0/15`** · **`30,337 MiB`** · `288.0 W` |
-| NPU 2 | `64.688/65.962 s` · `0/15` · `31,643 MiB` | **`26.697/26.722 s`** · `Δ0.151 s` · **`0/15`** · **`30,336 MiB`** · `292.3 W` |
-| NPU 3 | `66.241/66.439 s` · `0/15` · `31,639 MiB` | **`26.697/26.720 s`** · `Δ0.038 s` · **`0/15`** · **`30,326 MiB`** · `303.6 W` |
-| NPU 4 | `64.038/64.160 s` · `0/15` · `31,638 MiB` | **`26.749/26.779 s`** · `Δ0.107 s` · **`0/15`** · **`30,331 MiB`** · `288.8 W` |
-| NPU 5 | `64.001/64.597 s` · `0/15` · `31,637 MiB` | **`26.751/26.815 s`** · `Δ0.177 s` · **`0/15`** · **`30,326 MiB`** · `302.3 W` |
-| NPU 6 | `63.826/65.066 s` · `0/15` · `31,640 MiB` | **`27.180/27.237 s`** · `Δ0.508 s` · **`0/15`** · **`30,324 MiB`** · `315.0 W` |
-| NPU 7 | `65.252/65.617 s` · `0/15` · `31,625 MiB` | **`26.578/26.640 s`** · `Δ0.107 s` · **`0/15`** · **`30,332 MiB`** · `289.9 W` |
+| NPU 0 | `64.016/64.178 s` · `0/15` · `31,707 MiB` | **`25.227/25.280 s`** · `Δ0.122 s` · **`0/15`** · **`30,403 MiB`** · `319.3 W` |
+| NPU 1 | `63.669/64.302 s` · `0/15` · `31,647 MiB` | **`24.945/24.983 s`** · `Δ0.129 s` · **`0/15`** · **`30,340 MiB`** · `298.5 W` |
+| NPU 2 | `64.655/64.986 s` · `0/15` · `31,641 MiB` | **`25.063/25.104 s`** · `Δ0.093 s` · **`0/15`** · **`30,335 MiB`** · `302.1 W` |
+| NPU 3 | `65.593/65.719 s` · `0/15` · `31,628 MiB` | **`25.117/25.144 s`** · `Δ0.070 s` · **`0/15`** · **`30,326 MiB`** · `315.1 W` |
+| NPU 4 | `64.034/65.878 s` · `0/15` · `31,626 MiB` | **`25.106/25.128 s`** · `Δ0.034 s` · **`0/15`** · **`30,325 MiB`** · `303.7 W` |
+| NPU 5 | `64.440/64.804 s` · `0/15` · `31,626 MiB` | **`25.142/25.201 s`** · `Δ0.140 s` · **`0/15`** · **`30,325 MiB`** · `313.4 W` |
+| NPU 6 | `65.488/65.558 s` · `0/15` · `31,626 MiB` | **`25.926/25.963 s`** · `Δ0.649 s` · **`0/15`** · **`30,333 MiB`** · `321.6 W` |
+| NPU 7 | `65.700/69.209 s` · `0/15` · `31,626 MiB` | **`24.973/25.013 s`** · `Δ0.065 s` · **`0/15`** · **`30,333 MiB`** · `297.4 W` |
 
 ---
 
