@@ -4,7 +4,7 @@
 
 Complete source code, unified **Before → After** patches, runtime configuration, quality gate, and 8-card benchmarks for optimizing **MiniMax-H3** (`864×480`, 107 frames @ 24 fps, 4-step Turbo LoRA, joint audio-video generation) on **8× Ascend 910B4 (32 GiB HBM/card, CANN 8.5.0)**.
 
-![Before vs. After Visual Comparison (seed=1205, 4x Nearest-Neighbor Crop)](frames/compare_1205_before_after.png)
+![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_1205_before_after.png)
 
 > **Key Results (`Before` → `After`)**
 > - **Production Benchmark (Standard Prompt, `Before` vs. `After`)**: Post-40 hot throughput **`435.6` → `1,101.52 clips/h`** (**`2.529×`** cumulative speedup; formula steady-state **`1,153.12 clips/h`** [`2.556×`]; median latency **`63.85 s` → `24.9757 s/clip`**, `T_denoise = 20.1076 s`; 7 cards at `24.85–25.07 s` with NPU 6 at `25.71 s` DP8 sync barrier; 8-card peak HBM **`30,354 MiB`**; **`0/120`** slow steps; **`48/48` bit-identical H.264 & WAV PCM MD5s** vs. pre-P15).
@@ -14,7 +14,7 @@ Complete source code, unified **Before → After** patches, runtime configuratio
 
 ---
 
-## 1. Playable Outputs & Showcase Prompt (`seed=1205`)
+## 1. Playable Outputs & Showcase Prompt
 
 Unmodified `NPU 0` outputs from the same-session 8-card **Before vs. After** run (matching the 4× nearest-neighbor crop above; `PSNR = 34.467 dB`, `SSIM = 0.9286`, `Bidir Sharpness = 100.46%`, `Audio PSNR = 41.644 dB / Band Cos = 0.9959`, `qgate CONDITIONAL [exit 0]`):
 
@@ -203,6 +203,6 @@ To prevent cross-prompt mixing, the **Production Benchmark (Standard Prompt)** a
 │   ├── compare_1205_before_after.png          # 2-panel Before vs. After 4x nearest-neighbor visual comparison
 │   └── {before,after}_1205_f{000,054,064}.png
 └── videos/
-    ├── before_1205.mp4                        # Before (Baseline) clip (seed=1205)
-    └── after_1205.mp4                         # After (Optimized) clip (seed=1205)
+    ├── before_1205.mp4                        # Before (Baseline) clip
+    └── after_1205.mp4                         # After (Optimized) clip
 ```
