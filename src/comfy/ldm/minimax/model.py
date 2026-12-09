@@ -73,6 +73,10 @@ _H3_ROPE_PAD128_ATEXIT_REG = False
 _H3_FIA_PERSIST_OUT_CACHE = {}
 _H3_FIA_PERSIST_OUT_STATS = {"allocs": 0, "hits": 0}
 _H3_FIA_PERSIST_OUT_ATEXIT_REG = False
+_H3_B2_OP = None
+_H3_B2_TRIED = False
+_H3_FUSED_QKV_ROPE_STATS = {"b2_hits": 0, "fallback_hits": 0}
+_H3_FUSED_QKV_ROPE_ATEXIT_REG = False
 
 
 def _h3_pfa_op():
@@ -121,6 +125,37 @@ def _h3_fia_persist_out_summary():
         _H3_FIA_PERSIST_OUT_STATS["allocs"],
         _H3_FIA_PERSIST_OUT_STATS["hits"],
     ), flush=True)
+
+
+def _h3_fused_qkv_rope_summary():
+    print("[H3_DIT_FUSED_QKV_ROPE] summary: enabled=%s b2_hits=%d fallback_hits=%d" % (
+        os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0"),
+        _H3_FUSED_QKV_ROPE_STATS["b2_hits"],
+        _H3_FUSED_QKV_ROPE_STATS["fallback_hits"],
+    ), flush=True)
+
+
+def _h3_b2_op():
+    global _H3_B2_OP, _H3_B2_TRIED
+    if os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0") != "1":
+        return None
+    if not _H3_B2_TRIED:
+        _H3_B2_TRIED = True
+        try:
+            import importlib.util
+            so_path = os.environ.get(
+                "H3_DIT_FUSED_QKV_ROPE_SO",
+                "/data/reports/phase7_ascendc/b2_qkv_norm_rope/build/b2_qkv_norm_rope.so",
+            )
+            spec = importlib.util.spec_from_file_location("b2_qkv_norm_rope", so_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "fused_qkv_norm_rope_bnsd_out"):
+                    _H3_B2_OP = mod
+        except Exception:
+            _H3_B2_OP = None
+    return _H3_B2_OP
 
 
 def _h3_rope_pad128_cos_sin(cos, sin):
@@ -463,7 +498,7 @@ class Attention(nn.Module):
         _H3_ROPE_PAD128_STATS["perm_layers"] += 1
 
     def forward(self, x, rope_freqs=None, transformer_options={}):
-        global _H3_BNSD_V3_ATEXIT_REG, _H3_FIA_LAYOUT_ATEXIT_REG, _H3_ROPE_PAD128_ATEXIT_REG
+        global _H3_BNSD_V3_ATEXIT_REG, _H3_FIA_LAYOUT_ATEXIT_REG, _H3_ROPE_PAD128_ATEXIT_REG, _H3_FUSED_QKV_ROPE_ATEXIT_REG
         if not _H3_BNSD_V3_ATEXIT_REG:
             _H3_BNSD_V3_ATEXIT_REG = True
             import atexit
@@ -478,6 +513,11 @@ class Attention(nn.Module):
             _H3_ROPE_PAD128_ATEXIT_REG = True
             import atexit
             atexit.register(_h3_rope_pad128_summary)
+        fused_qkv_rope_mode = os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0") == "1"
+        if fused_qkv_rope_mode and not _H3_FUSED_QKV_ROPE_ATEXIT_REG:
+            _H3_FUSED_QKV_ROPE_ATEXIT_REG = True
+            import atexit
+            atexit.register(_h3_fused_qkv_rope_summary)
         use_rope_pad128 = (
             rope_pad128_mode
             and self._h3_is_dit_attn
@@ -501,7 +541,7 @@ class Attention(nn.Module):
         if use_rope_pad128:
             self._ensure_rope_perm128()
         s = x.shape[0]
-        q, k, v = self.qkv_proj(x).split(self.heads * self.head_dim, dim=-1)
+        qkv = self.qkv_proj(x)
         if fia_layout_mode in ("bnsd_v3", "bnsd_bsnd"):
             fia_mode = os.environ.get("H3_DIT_FIA", "0")
             use_fia_layout = (
@@ -510,15 +550,12 @@ class Attention(nn.Module):
                 and not comfy.model_management.in_training
                 and torch_npu is not None
                 and transformer_options.get("sequence_parallel_context") is None
-                and h3_pfa_usable(q)
-                and q.dtype == torch.bfloat16
+                and h3_pfa_usable(qkv)
+                and qkv.dtype == torch.bfloat16
                 and not (os.environ.get("H3_PFA_FP16", "0") == "1")
                 and _h3_fia_op() is not None
             )
             if use_fia_layout:
-                qb = q.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
-                kb = k.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
-                vb = v.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
                 qw = comfy.model_management.cast_to(self.q_norm.weight, device=x.device)
                 kw = comfy.model_management.cast_to(self.k_norm.weight, device=x.device)
                 cos, sin = rope_freqs
@@ -531,6 +568,56 @@ class Attention(nn.Module):
                     cos_b = cos.transpose(1, 2)
                     sin_b = sin.transpose(1, 2)
                     rot_dim = cos.shape[-1]
+                if fused_qkv_rope_mode:
+                    b2_mod = _h3_b2_op()
+                    b2_ok = (
+                        b2_mod is not None
+                        and pad128_cs is not None
+                        and self.heads == 56
+                        and self.head_dim == 128
+                        and self.q_norm.eps == self.k_norm.eps
+                        and s > 0
+                        and qkv.ndim == 2
+                        and qkv.shape[0] == s
+                        and qkv.shape[1] == 21504
+                        and qkv.dtype == torch.bfloat16
+                        and qkv.is_contiguous()
+                        and qw.shape == (128,) and qw.dtype == torch.bfloat16 and qw.is_contiguous()
+                        and kw.shape == (128,) and kw.dtype == torch.bfloat16 and kw.is_contiguous()
+                        and cos_b.shape == (1, 1, s, 128) and cos_b.dtype == torch.bfloat16 and cos_b.is_contiguous()
+                        and sin_b.shape == (1, 1, s, 128) and sin_b.dtype == torch.bfloat16 and sin_b.is_contiguous()
+                    )
+                    if b2_ok:
+                        b2_ran = False
+                        qn = kn = vb = None
+                        try:
+                            assert qkv.shape == (s, 21504) and qkv.dtype == torch.bfloat16 and qkv.is_contiguous()
+                            assert qw.shape == (128,) and qw.dtype == torch.bfloat16 and qw.is_contiguous()
+                            assert kw.shape == (128,) and kw.dtype == torch.bfloat16 and kw.is_contiguous()
+                            assert cos_b.shape == (1, 1, s, 128) and cos_b.dtype == torch.bfloat16 and cos_b.is_contiguous()
+                            assert sin_b.shape == (1, 1, s, 128) and sin_b.dtype == torch.bfloat16 and sin_b.is_contiguous()
+                            qn = torch.empty((1, 56, s, 128), device=qkv.device, dtype=torch.bfloat16)
+                            kn = torch.empty((1, 56, s, 128), device=qkv.device, dtype=torch.bfloat16)
+                            vb = torch.empty((1, 56, s, 128), device=qkv.device, dtype=torch.bfloat16)
+                            b2_mod.fused_qkv_norm_rope_bnsd_out(qkv, qw, kw, cos_b, sin_b, qn, kn, vb, float(self.q_norm.eps))
+                            b2_ran = True
+                        except Exception:
+                            qn = kn = vb = None
+                            b2_ran = False
+                        if b2_ran:
+                            del qkv
+                            _H3_FUSED_QKV_ROPE_STATS["b2_hits"] += 1
+                            _H3_FIA_LAYOUT_STATS["layout_hits"] += 1
+                            _H3_FIA_STATS["fia_hits"] += 1
+                            attn_out = h3_fia_attn_bnsd(qn, kn, vb, s, self.heads, self.head_dim, out_layout=fia_layout_mode)
+                            del qn, kn, vb
+                            return self.out_proj(attn_out)
+                    _H3_FUSED_QKV_ROPE_STATS["fallback_hits"] += 1
+                q, k, v = qkv.split(self.heads * self.head_dim, dim=-1)
+                del qkv
+                qb = q.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
+                kb = k.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
+                vb = v.view(s, self.heads, self.head_dim).transpose(0, 1).contiguous().unsqueeze(0)
                 qn = torch_npu.npu_rms_norm(qb, qw, self.q_norm.eps)[0]
                 kn = torch_npu.npu_rms_norm(kb, kw, self.k_norm.eps)[0]
                 if rot_dim == self.head_dim:
@@ -547,6 +634,8 @@ class Attention(nn.Module):
                 _H3_FIA_STATS["fia_hits"] += 1
                 return self.out_proj(h3_fia_attn_bnsd(qn, kn, vb, s, self.heads, self.head_dim, out_layout=fia_layout_mode))
             _H3_FIA_LAYOUT_STATS["fallback_hits"] += 1
+        q, k, v = qkv.split(self.heads * self.head_dim, dim=-1)
+        del qkv
         use_bnsd_v3 = (
             os.environ.get("H3_DIT_BNSD_V3", "0") == "1"
             and os.environ.get("H3_DIT_FIA", "0") == "0"
@@ -1116,7 +1205,7 @@ class MiniMaxH3Model(nn.Module):
             and not (os.environ.get("H3_PFA_FP16", "0") == "1")
         ):
             transformer_options = dict(transformer_options)
-            transformer_options["_h3_rope_pad128_cs"] = _h3_rope_pad128_cos_sin(rope_freqs[0], rope_freqs[1])
+            transformer_options["_h3_rope_pad128_cs"] = tuple(t.contiguous() for t in _h3_rope_pad128_cos_sin(rope_freqs[0], rope_freqs[1]))
 
         # blocks
         patches_replace = transformer_options.get("patches_replace", {})
@@ -1163,6 +1252,12 @@ class MiniMaxH3Model(nn.Module):
             print("[H3_DIT_FIA_PERSIST_OUT] allocs=%d hits=%d" % (
                 _H3_FIA_PERSIST_OUT_STATS["allocs"],
                 _H3_FIA_PERSIST_OUT_STATS["hits"],
+            ), flush=True)
+        if os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0") == "1":
+            print("[H3_DIT_FUSED_QKV_ROPE] enabled=%s b2_hits=%d fallback_hits=%d" % (
+                os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0"),
+                _H3_FUSED_QKV_ROPE_STATS["b2_hits"],
+                _H3_FUSED_QKV_ROPE_STATS["fallback_hits"],
             ), flush=True)
 
         if sp_context is not None:

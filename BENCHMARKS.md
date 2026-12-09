@@ -1,55 +1,58 @@
 # MiniMax-H3 on 8× Ascend 910B4 (CANN 8.5.0) — Complete Benchmark Tables (`Before` vs. `After`)
 
 > **Workload Preconditions**: `8× Ascend 910B4 (32 GiB HBM/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode & disk write** · DP8 with 12 NUMA-pinned CPU cores/card.  
-> **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the final sealed **Production Standard-Prompt Benchmark** (`1,081.34 clips/h`, all 8 modified files incl. AudioVAE Polyphase), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`432.51 → 1,042.90 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
+> **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the final sealed **Production Standard-Prompt Benchmark** (`6E-D-CLEAN+P15`, `1,101.52 clips/h`, all 8 modified files + custom Ascend C `b2_qkv_norm_rope` kernel), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`432.51 → 1,042.90 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
 
 ![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_1202_before_after.png)
 
 ---
 
-## 1. Final Sealed Production Benchmark — Standard Prompt (`Before` vs. `After`)
+## 1. Final Sealed Production Benchmark — Standard Prompt (`Before` vs. `After: 6E-D-CLEAN+P15`)
 
 - **Prompt SHA-1 Prefix**: `7822b44d2217` · **Sample Structure**: `8 cards × 6 rounds = 48 clips` (1 warmup round + 5 hot measurement rounds = 40 hot clips).
-- **AudioVAE Polyphase (`H3_AVAE_POLYPHASE=1`) Same-Session A/B Verification**: On top of the full pre-polyphase stack (`1,052.00 clips/h`), enabling `H3_AVAE_POLYPHASE=1` lifted post-40 hot throughput to **`1,081.34 clips/h` (`+2.79%`, `5/5` round wins)** and cut Audio VAE (`node 121`) from **`1.1002 → 0.2960 s` (`-73.10%`)**, with **`48/48` bit-identical H.264 raw stream & WAV PCM MD5s**.
+- **Patch 15 (`H3_DIT_FUSED_QKV_ROPE=1`) Same-Session A/B Verification (`P14 → +P15`)**: Enabling the custom Ascend C `b2_qkv_norm_rope` kernel (`100.00000% 0-ULP` over `107.57M` elements, `0 diff`) lifted post-40 hot throughput from `1,084.48 → 1,101.52 clips/h` (`+1.57%`, `5/5` round wins), formula steady-state from `1,120.10 → 1,153.12 clips/h` (`+2.95%`), and cut `T_denoise` from `20.8830 → 20.1076 s` (`-3.71%`) with **`9,600/9,600` hits / `0` fallbacks** and **`48/48` bit-identical H.264 raw stream & WAV PCM MD5s**.
 
 ### 1.1 Four-Caliber Throughput & Single-Item Breakdown
 
-| Metric / Caliber | Before (Baseline, native `tile=256`) | **After (Final Full Optimization)** | Speedup / Delta |
+| Metric / Caliber | Before (Baseline, native `tile=256`) | **After (`6E-D-CLEAN+P15`)** | Speedup / Delta |
 |---|---:|---:|---:|
-| ① `warm0` Cold-Start Wall (8 clips) | — | **`62.9 s`** | — |
-| ② **Post-40 Hot Wall (disk-saved)** | — | **`133.168 s`** | `round0–4`: `26.3 / 26.6 / 26.8 / 26.7 / 26.7 s` |
-| ② **Post-40 Hot Throughput (`clips/h`)** | `435.6` *(48-clip baseline)* | **`1,081.34`** | **`2.482×`** *(cross-session cumulative)* |
-| ③ All-48 Wall / Throughput incl. Cold Start | `435.6 clips/h` | **`196.068 s` / `881.33 clips/h`** | **`2.023×`** |
-| ④ Formula Steady-State (`8×3600 / med_Total`) | `~451` | **`1,119.32`** | **`2.482×`** (`63.85 / 25.7300 s`) |
-| Single-Item `Total` (`t_total_server_s`) | `63.85 s` *(mean)* | **`25.7300 s`** *(hot-40 med)* | **`-38.12 s` (`-59.7%`)** |
-| ↳ `T_e2e(sum4)` (`T_te+T_cond+T_denoise+T_vae`) | — | **`25.2821 s`** | — |
-| ↳ `T_denoise` (4-step DiT) | — | **`20.8274 s`** | — |
-| ↳ `T_vae` (`121` Audio + `122` Video) | — | **`4.4543 s`** | — |
-| ↳↳ `121` (Audio VAE, polyphase `groups=C`) | — | **`0.2960 s`** | `-73.10%` vs. `1.1002 s` pre-polyphase |
-| ↳↳ `122` (Video VAE, `tile=256 / ov=32 / B=2`) | — | **`4.1723 s`** | — |
-| ↳ `T_encode` (MP4 encode & write) | — | **`0.4295 s`** | — |
+| ① `warm0` Cold-Start Wall (8 clips) | — | **`63.0 s`** | — |
+| ② **Post-40 Hot Wall (disk-saved)** | — | **`130.729 s`** | `round0–4`: `25.7 / 26.0 / 26.3 / 26.4 / 26.3 s` |
+| ② **Post-40 Hot Throughput (`clips/h`)** | `435.6` *(48-clip baseline)* | **`1,101.52`** | **`2.529×`** *(cross-session; `+1.57%` vs. P14)* |
+| ③ All-48 Wall / Throughput incl. Cold Start | `435.6 clips/h` | **`193.729 s` / `891.97 clips/h`** | **`2.048×`** |
+| ④ Formula Steady-State (`8×3600 / med_Total`) | `~451` | **`1,153.12`** | **`2.556×`** (`63.85 / 24.9757 s`) |
+| Single-Item `Total` (`t_total_server_s`) | `63.85 s` *(mean)* | **`24.9757 s`** *(hot-40 med)* | **`-38.87 s` (`-60.9%`)** |
+| ↳ `T_e2e(sum4)` (`T_te+T_cond+T_denoise+T_vae`) | — | **`24.5165 s`** | — |
+| ↳ `T_denoise` (4-step DiT, Ascend C B2) | — | **`20.1076 s`** | `-3.71%` vs. `20.8830 s` pre-P15 |
+| ↳ `T_vae` (`121` Audio + `122` Video) | — | **`4.4726 s`** | — |
+| ↳↳ `121` (Audio VAE, polyphase `groups=C`) | — | **`0.2767 s`** | `-73.1%` vs. pre-polyphase |
+| ↳↳ `122` (Video VAE, `tile=256 / ov=32 / B=2`) | — | **`4.2084 s`** | — |
+| ↳ `T_encode` (MP4 encode & write) | — | **`0.4320 s`** | — |
 | ↳ Hot `offload` | — | **`0.0000 s`** | `0` dual-VAE reloads across `8/8` cards |
 | 8-Card Peak HBM Device (`MiB`) | — | **`30,354 MiB`** | `0 OOM` |
-| Hot Slow Steps (`s24 > med + 0.35 s`) | — | **`0/120` (`0.00%`)** | `med_s24 = 5.1753 s`, `thresh = 5.5253 s` |
-| Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,098.4` / `2,666.6 W`** | — |
-| Media `ffprobe` (`864×480 / 107f / 24fps / crf=23.0 / AAC 32k 2ch`) | Clean | **`48/48 PASS`** | Size med `0.6626 MB` (`0.618–0.733`), `v:0` med `1.044 Mbps` |
+| Hot Slow Steps (`s24 > med + 0.35 s`) | — | **`0/120` (`0.00%`)** | `med_s24 = 4.9861 s`, `thresh = 5.3361 s` |
+| Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,110.2` / `2,713.7 W`** | — |
+| Media `ffprobe` (`864×480 / 107f / 24fps / crf=23.0 / AAC 32k 2ch`) | Clean | **`48/48 PASS`** | Size med `0.6626 MB`, `v:0` med `1.044 Mbps` |
 
-### 1.2 NPU 0–7 Per-Card Telemetry (Production Final After)
+### 1.2 NPU 0–7 Per-Card Telemetry (Production Final After: `6E-D-CLEAN+P15`)
+
+*Note: 7 cards (NPU 0–5, 7) entered the `24.85–25.07 s` band, while NPU 6 (`25.7111 s`) acts as the DP8 synchronous barrier.*
 
 | Card | Hot Med / Max `Total` (`s`) | Spread (`max-min`, `s`) | `s24` Slow Steps | Peak HBM (`MiB`) | Active Mean Power (`W`) |
 |---:|---|---:|---:|---:|---:|
-| NPU 0 | `25.7744 / 25.9163` | `0.2123` | `0/15` | **`30,354`** | `314.2` |
-| NPU 1 | `25.5769 / 25.6724` | **`0.1062`** | **`0/15`** | `30,290` | `293.1` |
-| NPU 2 | `25.6698 / 25.8040` | `0.1828` | `0/15` | `30,288` | `296.7` |
-| NPU 3 | `25.7419 / 25.7970` | `0.0733` | `0/15` | `30,286` | `308.1` |
-| NPU 4 | `25.7257 / 25.7959` | `0.1263` | `0/15` | `30,294` | `295.1` |
-| NPU 5 | `25.7501 / 25.7828` | `0.0975` | `0/15` | `30,292` | `307.2` |
-| NPU 6 | `26.0979 / 26.2739` | `0.5611` | `0/15` | `30,284` | `322.5` |
-| NPU 7 | `25.6276 / 25.6699` | `0.0805` | `0/15` | `30,292` | `295.5` |
+| NPU 0 | `25.0735 / 25.1553` | `0.2091` | `0/15` | **`30,354`** | `315.1` |
+| NPU 1 | `24.9301 / 24.9448` | **`0.0264`** | **`0/15`** | `30,298` | `294.9` |
+| NPU 2 | `24.9344 / 24.9941` | `0.1821` | `0/15` | `30,288` | `299.0` |
+| NPU 3 | `25.0420 / 25.1404` | `0.1676` | `0/15` | `30,292` | `312.1` |
+| NPU 4 | `24.9787 / 24.9861` | `0.0779` | `0/15` | `30,292` | `300.7` |
+| NPU 5 | `25.0122 / 25.0752` | `0.1611` | `0/15` | `30,292` | `311.9` |
+| NPU 6 | `25.7111 / 25.8117` | `0.6633` | `0/15` | `30,292` | `322.0` |
+| NPU 7 | `24.8528 / 24.9219` | `0.0842` | `0/15` | `30,291` | `300.0` |
 
-### 1.3 Prompt-Switch Reload Safety (`NPU 1` Single-Card Stress Tests)
+### 1.3 Prompt-Switch & Dynamic `S` Reload Safety (`NPU 1` Single-Card Stress Tests)
 - **3-Switch Qwen3-VL TE Reload Stress**: `3/3` real prompt switches triggered full DiT offload + `25,883.83 MB` Qwen3-VL TE reload + DiT reload (`cast_delta=100`) — **`0 OOM`**, `npu-smi` peak HBM **`30,646 MiB`**, immediate recovery to **`26.37 s`** on the following cached round.
-- **AudioVAE Polyphase Reload Check (7-Request Sequence)**: `cast_deltas = [100, 0, 0, 0, 100, 100, 0]`, `polyphase = 7/7` (`127 UpSample1d + 7 ConvT1d / 0 fallbacks`), **`0 OOM`** (`/system_stats` device peak `26,771.8 MiB`). Reload rounds incur a one-time `_h3_poly_cache` rebuild after `_apply()` clears the cache (`node 121` = `0.5957 / 0.5855 s`), immediately recovering to **`0.3008 s`** (`Total = 25.5847 s`, `0` slow steps) on the following hot round.
+- **AudioVAE Polyphase Reload Check (7-Request Sequence)**: `cast_deltas = [100, 0, 0, 0, 100, 100, 0]`, `polyphase = 7/7` (`127 UpSample1d + 7 ConvT1d / 0 fallbacks`), **`0 OOM`** (`/system_stats` device peak `26,771.8 MiB`).
+- **Ascend C B2 Dynamic `S` (`310→160→310`) Reload Check (10-Request Sequence)**: `cast_deltas = [100, 0, 0, 0, 0, 0, 0, 100, 100, 0]`, `10/10` requests `b2_hits=200 / fallbacks=0`, **`0 OOM`** (reload peak `27,356.2 MiB`), hot `measure` peak HBM reduced by **`-618.9 ~ -828.8 MiB`** (`25,772.6–25,773.0 MiB` vs. `26,601.8 MiB`), and immediate hot recovery to **`24.8188 s`** (`0` slow steps).
 
 ---
 

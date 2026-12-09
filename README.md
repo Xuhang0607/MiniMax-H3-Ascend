@@ -6,11 +6,11 @@ Complete source code, unified **Before → After** patches, runtime configuratio
 
 ![Before vs. After Visual Comparison (seed=1202, 4x Nearest-Neighbor Crop)](frames/compare_1202_before_after.png)
 
-> **Key Results (`Before` Baseline → `After` Full Optimization)**
-> - **Production Benchmark (Standard Prompt, Complete 8-File Optimization incl. AudioVAE Polyphase)**: Post-40 hot throughput **`435.6` → `1,081.34 clips/h`** (**`2.482×`** cumulative speedup; formula steady-state **`1,119.32 clips/h`**; median latency **`63.85 s` → `25.73 s/clip`**; 8-card peak HBM **`30,354 MiB`**; **`0/120`** slow steps).
-> - **Public Playable Showcase (`AV-SYNC-PROBE`, Same-Session 8-Card Run)**: Post-40 hot throughput **`432.51` → `1,042.90 clips/h`** (**`2.411×`**; peak HBM **`31,707` → `30,401 MiB`**, `-1,306 MiB`; **`0/120`** slow steps; *captured prior to AudioVAE Polyphase, which produces `48/48` bit-identical H.264 & WAV PCM output while cutting Audio VAE `1.10 s → 0.30 s`*).
+> **Key Results (`Before` Baseline → `After` Full Optimization, Sealed `6E-D-CLEAN+P15`)**
+> - **Production Benchmark (Standard Prompt, Complete 8-File Optimization + Custom Ascend C Kernel)**: Post-40 hot throughput **`435.6` → `1,101.52 clips/h`** (**`2.529×`** cumulative speedup; formula steady-state **`1,153.12 clips/h`** [`2.556×`]; median latency **`63.85 s` → `24.9757 s/clip`**, `T_denoise = 20.1076 s`; 7 cards at `24.85–25.07 s` with NPU 6 at `25.71 s` DP8 sync barrier; 8-card peak HBM **`30,354 MiB`**; **`0/120`** slow steps; **`9,600/9,600`** kernel hits / `0` fallbacks; **`48/48` bit-identical H.264 & WAV PCM MD5s** vs. pre-P15).
+> - **Public Playable Showcase (`AV-SYNC-PROBE`, Same-Session 8-Card Run)**: Post-40 hot throughput **`432.51` → `1,042.90 clips/h`** (**`2.411×`**; peak HBM **`31,707` → `30,401 MiB`**, `-1,306 MiB`; **`0/120`** slow steps; *captured prior to AudioVAE Polyphase and the custom Ascend C `b2_qkv_norm_rope` kernel, both of which preserve `48/48` bit-identical H.264 & WAV PCM output while cutting Audio VAE `1.10 s → 0.28–0.30 s` and DiT `T_denoise` `20.88 s → 20.11 s`*).
 > - **Workload Scope**: `8× Ascend 910B4 (32 GiB/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode and disk write**.
-> - **Prompt-Switch Memory Safety (Single-Card Stress Test)**: Switching prompts triggers full DiT offload and **`25.9 GB` (`25,883.83 MB`) Qwen3-VL text-encoder reload** — **`0 OOM`** across repeated switches (`npu-smi` peak HBM **`30,646 MiB`**; AudioVAE polyphase rebuilds its cache once on reload in `~0.59 s` and immediately recovers to **`0.3008 s`** / `25.58 s` total on the next cached round).
+> - **Prompt-Switch & Dynamic `S` Memory Safety (Single-Card NPU 1 Stress Test)**: Switching prompts triggers full DiT offload and **`25.9 GB` (`25,883.83 MB`) Qwen3-VL text-encoder reload** — **`0 OOM`** across repeated switches and dynamic `S` (`310→160→310`), with hot `measure` peak HBM dropping by **`-618.9 ~ -828.8 MiB`** (`25,772.6–25,773.0 MiB` vs. `26,601.8 MiB`) and immediate recovery to **`24.8188 s`** (`0` slow steps) on the next cached round.
 
 ---
 
@@ -44,12 +44,13 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
 
 ## 2. Engineering Architecture — Complete `Before → After` Changes
 
-Every optimization from the unmodified upstream baseline (`63.85–64.12 s/clip`) to the final build (`25.73 s/clip`) is shipped in [src/](src/) and [patches/](patches/) (`+1,670` lines across 8 files), controlled via environment flags (see [configs/optimized.env](configs/optimized.env)) while keeping clean native `tile_size=256` defaults:
+Every optimization from the unmodified upstream baseline (`63.85–64.12 s/clip`) to the final sealed build (`24.9757 s/clip`) is shipped in [src/](src/), [patches/](patches/), and [ascendc/b2_qkv_norm_rope/](ascendc/b2_qkv_norm_rope/), controlled via environment flags (see [configs/optimized.env](configs/optimized.env)) while keeping clean native `tile_size=256` defaults:
 
-1. **DiT NPU Operator Fusion, INT8 Quantization & Fused Attention (`model.py`, `ops.py`)**:
+1. **DiT NPU Operator Fusion, INT8 Quantization, Fused Attention & Custom Ascend C Kernel (`model.py`, `ops.py`, `ascendc/b2_qkv_norm_rope/`)**:
    - **Ascend NPU Fused Primitives (enabled by default in code)**: Replaces unfused PyTorch ops with `torch_npu.npu_rms_norm`, `torch_npu.npu_swiglu` (`_NpuFusedActivations`), `torch_npu.npu_rotary_mul` (3D/1D RoPE), and `torch_npu.npu_prompt_flash_attention` (`H3_PFA=1` fallback path).
    - **W8A8 INT8 Dynamic Quantization + NZ Weight Layout**: Activates `torch_npu.npu_dynamic_quant` + `QuantBatchMatmulV3` (`H3_INT8_DQ=1`) and converts DiT main-trunk linear weights to Ascend NZ format via `torch_npu.npu_format_cast` (`H3_W8A8_NZ=1`).
    - **DiT-Scoped BF16 FIA & RoPE Alignment**: Upgrades DiT attention to BF16 `torch_npu.npu_fused_infer_attention_score` (`H3_DIT_FIA=dit_only`, keeping the 2 RefinerBlocks on the safe path to protect audio fidelity) with `bnsd_v3` layout (`H3_DIT_FIA_LAYOUT=bnsd_v3`) and RoPE head-dim 128 alignment (`H3_DIT_ROPE_PAD128=1`).
+   - **Custom Ascend C `b2_qkv_norm_rope` Fused Kernel & Lifetime Shrink (`15_dit_fused_qkv_rope.patch`, `H3_DIT_FUSED_QKV_ROPE=1`)**: Fuses DiT `Q/K RMSNorm + Split-Half 3D RoPE + BNSD Transpose + Pad128` into a single custom Ascend C kernel (`h3_qkv_norm_rope_kernel.cpp`, `host_bind.cpp`, `CMakeLists.txt`) and releases `qkv` / `qn, kn, vb` immediately (`1.20 GiB` transient HBM freed early). Verified **`100.00000% 0-ULP`** (`107.57M` elements, `0 diff`), **`9,600/9,600`** hits / `0` fallbacks, **`48/48` bit-identical H.264 & WAV PCM MD5s**, and **`-0.7754 s` (`-3.71%`)** on `T_denoise` (`20.8830 → 20.1076 s`).
 2. **Tail-Latency Stabilization (`model.py`)**:
    - Telemetry on NPU 1 slow steps showed inflated FIA external data-load latency (`27.28 → 46.00 ms`) while Cube/Vector compute times stayed flat and clocks held steady at `1650 MHz / reason=0` across 224 samples — **ruling out an earlier power-throttling hypothesis**.
    - Reusing a persistent ~`205 MiB` FIA `.out()` buffer across requests (`H3_DIT_FIA_PERSIST_OUT=1`) eliminated `empty_cache()` buffer churn, tightening NPU 1 hot latency spread from `1.14 s → 0.11 s` with **`0/120` slow steps** and bit-identical output. *(Physical-page / HBM bank remapping after `empty_cache()` remains an unprobed working hypothesis.)*
@@ -81,6 +82,7 @@ The repository ships **both** complete drop-in optimized source files ([src/](sr
 | 6 | [06_video_types_stream_encode.patch](patches/06_video_types_stream_encode.patch) (`+280` lines) | `comfy_api/latest/_input_impl/video_types.py` | Bulk frame conversion, contiguous uint8 staging (`H3_ENCODE_CONTIG_U8`), streamed MP4 encoder (`StreamH264Encoder`) |
 | 7 | [07_nodes_stream_encode.patch](patches/07_nodes_stream_encode.patch) (`+42` lines) | `comfy_extras/nodes_minimax_h3.py` | Model residency (`H3_KEEP_MODEL=1`) & streamed decode-to-encode handoff (`H3_STREAM_ENCODE=1`) |
 | 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch) (`+101` lines) | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *(Optional)* Device-side per-step timing (`H3_DEVICE_STEPS`) & NPU profiler (`H3_PROFILE_DIR`) |
+| 9 | [15_dit_fused_qkv_rope.patch](patches/15_dit_fused_qkv_rope.patch) | `comfy/ldm/minimax/model.py` *(on top of 01)* | Custom Ascend C `b2_qkv_norm_rope` fused kernel (`H3_DIT_FUSED_QKV_ROPE`) & `1.20 GiB` HBM lifetime shrink |
 
 ```bash
 # Option A: Apply unified Before -> After patches onto clean upstream ComfyUI
@@ -91,6 +93,10 @@ done
 
 # Option B: Copy drop-in optimized source files directly into ComfyUI root
 cp -r /path/to/repo/src/* /path/to/ComfyUI/
+
+# Build custom Ascend C kernel (pure source in ascendc/b2_qkv_norm_rope/, requires CANN 8.5.0)
+cd /path/to/repo/ascendc/b2_qkv_norm_rope
+cmake -B build && cmake --build build -j
 
 # Activate all After optimizations (unset H3_* and PYTORCH_NPU_ALLOC_CONF to roll back)
 source /path/to/repo/configs/optimized.env
@@ -105,21 +111,21 @@ python3 /path/to/repo/scripts/qgate.py selftest
 
 To prevent cross-prompt mixing, the **Final Production Benchmark (Standard Prompt)** and the **Public Playable Showcase (`AV-SYNC-PROBE`)** are reported separately below. Full NPU 0–7 per-card telemetry, `ffprobe` audits, `qgate` results, and MD5 checksums are in [BENCHMARKS.md](BENCHMARKS.md) and [data/summary.json](data/summary.json).
 
-### 4.1 Production Benchmark — Standard Prompt (Final Sealed After, All 8 Files incl. AudioVAE Polyphase)
+### 4.1 Production Benchmark — Standard Prompt (Final Sealed After: `6E-D-CLEAN+P15`, incl. Ascend C Kernel)
 
 | Metric | Before (Baseline) | **After (Full Optimization)** | Speedup / Delta |
 |---|---:|---:|---:|
-| ① `warm0` Cold-Start Wall (8 clips) | — | **`62.9 s`** | — |
-| ② **Post-40 Hot Wall (incl. MP4 disk write)** | — | **`133.168 s`** | `5/5` hot rounds (`26.3–26.8 s`) |
-| ② **Post-40 Hot Throughput (`clips/h`, `T_cond=0`)** | `435.6` *(all-48 baseline)* | **`1,081.34`** | **`2.482×`** *(cross-session cumulative)* |
-| ③ All-48 Throughput incl. Cold Start (`clips/h`) | `435.6` | **`881.33`** (`196.068 s`) | **`2.023×`** |
-| ④ Formula Steady-State (`8×3600 / med_Total`) | `~451` | **`1,119.32`** | **`2.482×`** (`63.85 / 25.73 s`) |
-| Single-Clip Median Latency (`Total`) | `63.85 s` *(mean)* | **`25.7300 s`** | **`-38.12 s` (`-59.7%`)** |
-| ↳ `T_denoise` / `122` Video VAE / `121` Audio VAE / `T_encode` | — | **`20.8274` / `4.1723` / `0.2960` / `0.4295 s`** | Hot `offload = 0.0000 s` |
-| 8-Card Peak HBM Device (`MiB`) | — | **`30,354 MiB`** | `0 OOM` (incl. `25.9 GB` TE reload) |
-| Hot Slow Steps (`s24 > med + 0.35 s`) | — | **`0/120` (`0.00%`)** | NPU 1 spread **`0.1062 s`** |
-| Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,098.4` / `2,666.6 W`** | — |
-| Quality & Zero-Loss MD5 | Clean (`grid16 1.250–1.258`) | **`33.63–35.05 dB` / SSIM `0.916–0.936` / `grid16 1.248–1.258`** | **`48/48` bit-identical MD5** for AudioVAE Polyphase (`+2.79%` same-session gain) |
+| ① `warm0` Cold-Start Wall (8 clips) | — | **`63.0 s`** | — |
+| ② **Post-40 Hot Wall (incl. MP4 disk write)** | — | **`130.729 s`** | `5/5` hot rounds (`25.7–26.4 s`) |
+| ② **Post-40 Hot Throughput (`clips/h`, `T_cond=0`)** | `435.6` *(all-48 baseline)* | **`1,101.52`** | **`2.529×`** *(cross-session; `+1.57%` vs. P14)* |
+| ③ All-48 Throughput incl. Cold Start (`clips/h`) | `435.6` | **`891.97`** (`193.729 s`) | **`2.048×`** |
+| ④ Formula Steady-State (`8×3600 / med_Total`) | `~451` | **`1,153.12`** | **`2.556×`** (`63.85 / 24.9757 s`) |
+| Single-Clip Median Latency (`Total`) | `63.85 s` *(mean)* | **`24.9757 s`** | **`-38.87 s` (`-60.9%`)** |
+| ↳ `T_denoise` / `122` Video VAE / `121` Audio VAE / `T_encode` | — | **`20.1076` / `4.2084` / `0.2767` / `0.4320 s`** | Hot `offload = 0.0000 s` |
+| 8-Card Peak HBM Device (`MiB`) | — | **`30,354 MiB`** | `0 OOM` (single-card hot `-618.9 ~ -828.8 MiB`) |
+| Hot Slow Steps (`s24 > med + 0.35 s`) | — | **`0/120` (`0.00%`)** | NPU 1 spread **`0.0264 s`** |
+| Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,110.2` / `2,713.7 W`** | — |
+| Quality & Zero-Loss MD5 | Clean (`grid16 1.250–1.258`) | **`33.63–35.05 dB` / SSIM `0.916–0.936` / `grid16 1.248–1.258`** | **`100% 0-ULP`** (`107.57M` elems) + **`48/48` bit-identical MD5** |
 
 ### 4.2 Public Playable Showcase — `AV-SYNC-PROBE` (Same-Session 8-Card Run, 96 Clips)
 
@@ -164,6 +170,7 @@ To prevent cross-prompt mixing, the **Final Production Benchmark (Standard Promp
 - **Video VAE `tile_batch=8` at `tile=256 / ov=32`**: `+198.28 ms` slower (`4,282.97` vs. `4,084.69 ms`) and `+494.3 MiB` peak allocation over `B=2`; `B=2` confirmed optimal.
 - **Video VAE naive `ROPE_PAD64` (right zero-pad to 64)**: `ViT3DDecoder` uses split-half 3D RoPE on `[:48]` (`[0..23]` paired with `[24..47]`); naive right-padding causes severe half-channel cross-talk (`max_abs_err = 6.9873`).
 - **Video VAE FP16 BSND PFA**: bit-identical to BNSD (`max_abs_err = 0.0`), but all 3 implementations run `+119` to `+184 ms` slower (`4,183–4,248 ms` vs. `4,064 ms` BNSD).
+- **DiT FIA FP16 / DiT FIA INT8 (silent `[0]`-slice read) / Stage A / Ascend C B1 (Hadamard+DQ)**: DiT FIA FP16 triggers Audio NaN; DiT FIA INT8 silently reads only the `[0]` slice; Stage A & Ascend C B1 were outperformed and superseded by `b2_qkv_norm_rope`.
 
 ---
 
@@ -177,10 +184,16 @@ To prevent cross-prompt mixing, the **Final Production Benchmark (Standard Promp
 ├── configs/
 │   └── optimized.env                          # Active After runtime environment flags
 ├── patches/
-│   ├── 01_dit_model_opt.patch                 # 8 unified Before -> After patches (git apply -p1)
+│   ├── 01_dit_model_opt.patch                 # Unified Before -> After patches (git apply -p1)
 │   ├── ...
 │   ├── 08_turbo_sampler_telemetry.patch
+│   ├── 15_dit_fused_qkv_rope.patch            # Patch 15: Ascend C B2 kernel + HBM lifetime shrink
 │   └── SHA256SUMS.txt
+├── ascendc/
+│   └── b2_qkv_norm_rope/                      # Pure-source custom Ascend C kernel (no binaries)
+│       ├── h3_qkv_norm_rope_kernel.cpp
+│       ├── host_bind.cpp
+│       └── CMakeLists.txt
 ├── src/                                       # Complete drop-in optimized ComfyUI source files
 │   ├── comfy/ldm/minimax/{model.py,vae.py,audio_vae.py}
 │   ├── comfy/{ops.py,samplers.py}
