@@ -21,8 +21,12 @@ Unmodified `NPU 0` outputs from the same-session 8-card **Before vs. After** run
 #### Before — Baseline (`0.7508 MB` · `v:0 1.202 Mbps` · `SHA-256 981e9750fc0f`)
 Video: [videos/before.mp4](videos/before.mp4) · Keyframes: [f000](frames/before_f000.png) · [f054](frames/before_f054.png) · [f064](frames/before_f064.png)
 
+https://github.com/user-attachments/assets/c6ba74a1-a9b4-4a9d-b881a163c0511ad
+
 #### After — Optimized (`0.7849 MB` · `v:0 1.264 Mbps` · `SHA-256 506c3c9a5da8`)
 Video: [videos/after.mp4](videos/after.mp4) · Keyframes: [f000](frames/after_f000.png) · [f054](frames/after_f054.png) · [f064](frames/after_f064.png)
+
+https://github.com/user-attachments/assets/ebaf06f5-dc02-4c18-9e81e88fd8b0ec3
 
 ### Showcase Prompt & Inputs (`AV-SYNC-PROBE`)
 
