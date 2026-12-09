@@ -21,8 +21,12 @@
 #### Before — 原生基线（`0.7508 MB` · `v:0 1.202 Mbps` · `SHA-256 981e9750fc0f`）
 视频：[videos/before.mp4](videos/before.mp4) · 无损关键帧：[f000](frames/before_f000.png) · [f054](frames/before_f054.png) · [f064](frames/before_f064.png)
 
+https://github.com/user-attachments/assets/c6ba74a1-a9b4-4a9d-b886-1a163c0511ad
+
 #### After — 完整优化（`0.7849 MB` · `v:0 1.264 Mbps` · `SHA-256 506c3c9a5da8`）
 视频：[videos/after.mp4](videos/after.mp4) · 无损关键帧：[f000](frames/after_f000.png) · [f054](frames/after_f054.png) · [f064](frames/after_f064.png)
+
+https://github.com/user-attachments/assets/ebaf06f5-dc02-4c18-9e87-1e88fd8b0ec3
 
 ### 评测提示词与首尾帧输入（`AV-SYNC-PROBE`）
 
