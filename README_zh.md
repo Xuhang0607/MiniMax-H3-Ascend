@@ -18,13 +18,13 @@
 
 以下两段视频为同会话 8 卡实测 `NPU 0` 原始产出（与上方 4× 放大对比图严格一致，支持页内直接播放；仓库 `videos/` 保留原始 MP4 供离线校验）：
 
-#### Before — 原生基线（`0.9300 MB` · `v:0 1.524 Mbps` · `grid16 1.2283 PASS` · `SHA-256 ec71007bb51e`）
+#### Before — 原生基线（`0.9300 MB` · `v:0 1.524 Mbps` · `grid16 1.2283 PASS` · `SHA-256 5ee93a82cd40`）
 无损关键帧：[f000](frames/before_1202_f000.png) · [f054](frames/before_1202_f054.png) · [f064](frames/before_1202_f064.png)  
 *注：在 `seed=1202` 上，未修改的 Before 基线自身在 `~1.1 s`（`f25–f27`）出现一次提示词未要求的早期杂闪，主白闪与 After 同在 `2.67 s`（`f064`）。*
 
 https://github.com/user-attachments/assets/04d89469-6c59-4e6c-92ed-77d5341fa39d
 
-#### After — 完整优化（`0.8058 MB` · `v:0 1.302 Mbps` · `grid16 1.2303 PASS` · `SHA-256 61f45b1c5508`）
+#### After — 完整优化（`0.8058 MB` · `v:0 1.302 Mbps` · `grid16 1.2303 PASS` · `SHA-256 a66a7598c845`）
 无损关键帧：[f000](frames/after_1202_f000.png) · [f054](frames/after_1202_f054.png) · [f064](frames/after_1202_f064.png)
 
 https://github.com/user-attachments/assets/5482af83-08c9-4de1-a478-fa9cfc91b6d7
