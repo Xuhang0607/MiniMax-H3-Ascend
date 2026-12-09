@@ -4,7 +4,7 @@
 
 Complete source code, unified **Before → After** patches, runtime configuration, quality gate, and 8-card benchmarks for optimizing **MiniMax-H3** (`864×480`, 107 frames @ 24 fps, 4-step Turbo LoRA, joint audio-video generation) on **8× Ascend 910B4 (32 GiB HBM/card, CANN 8.5.0)**.
 
-![Before vs. After Visual Comparison (seed=1202, 4x Nearest-Neighbor Crop)](frames/compare_1202_before_after.png)
+![Before vs. After Visual Comparison (seed=1205, 4x Nearest-Neighbor Crop)](frames/compare_1205_before_after.png)
 
 > **Key Results (`Before` → `After`)**
 > - **Production Benchmark (Standard Prompt, `Before` vs. `After`)**: Post-40 hot throughput **`435.6` → `1,101.52 clips/h`** (**`2.529×`** cumulative speedup; formula steady-state **`1,153.12 clips/h`** [`2.556×`]; median latency **`63.85 s` → `24.9757 s/clip`**, `T_denoise = 20.1076 s`; 7 cards at `24.85–25.07 s` with NPU 6 at `25.71 s` DP8 sync barrier; 8-card peak HBM **`30,354 MiB`**; **`0/120`** slow steps; **`48/48` bit-identical H.264 & WAV PCM MD5s** vs. pre-P15).
@@ -14,20 +14,15 @@ Complete source code, unified **Before → After** patches, runtime configuratio
 
 ---
 
-## 1. Playable Outputs & Showcase Prompt (`seed=1202`)
+## 1. Playable Outputs & Showcase Prompt (`seed=1205`)
 
-Unmodified `NPU 0` outputs from the same-session 8-card **Before vs. After** run (matching the 4× nearest-neighbor crop above; local copies are archived in `videos/`):
+Unmodified `NPU 0` outputs from the same-session 8-card **Before vs. After** run (matching the 4× nearest-neighbor crop above; `PSNR = 34.467 dB`, `SSIM = 0.9286`, `Bidir Sharpness = 100.46%`, `Audio PSNR = 41.644 dB / Band Cos = 0.9959`, `qgate CONDITIONAL [exit 0]`):
 
-#### Before — Baseline (`0.9300 MB` · `v:0 1.524 Mbps` · `grid16 1.2283 PASS` · `SHA-256 5ee93a82cd40`)
-Keyframes: [f000](frames/before_1202_f000.png) · [f054](frames/before_1202_f054.png) · [f064](frames/before_1202_f064.png)  
-*Note: On `seed=1202`, the unmodified baseline model emits an unprompted early flash around `~1.1 s` (`f25–f27`) before the prompted main flash at `2.67 s` (`f064`).*
+#### Before — Baseline (`0.7508 MB` · `v:0 1.202 Mbps` · `SHA-256 981e9750fc0f`)
+Video: [videos/before_1205.mp4](videos/before_1205.mp4) · Keyframes: [f000](frames/before_1205_f000.png) · [f054](frames/before_1205_f054.png) · [f064](frames/before_1205_f064.png)
 
-https://github.com/user-attachments/assets/04d89469-6c59-4e6c-92ed-77d5341fa39d
-
-#### After — Optimized (`0.8058 MB` · `v:0 1.302 Mbps` · `grid16 1.2303 PASS` · `SHA-256 a66a7598c845`)
-Keyframes: [f000](frames/after_1202_f000.png) · [f054](frames/after_1202_f054.png) · [f064](frames/after_1202_f064.png)
-
-https://github.com/user-attachments/assets/5482af83-08c9-4de1-a478-fa9cfc91b6d7
+#### After — Optimized (`0.7849 MB` · `v:0 1.264 Mbps` · `SHA-256 506c3c9a5da8`)
+Video: [videos/after_1205.mp4](videos/after_1205.mp4) · Keyframes: [f000](frames/after_1205_f000.png) · [f054](frames/after_1205_f054.png) · [f064](frames/after_1205_f064.png)
 
 ### Showcase Prompt & Inputs (`AV-SYNC-PROBE`)
 
@@ -205,9 +200,9 @@ To prevent cross-prompt mixing, the **Production Benchmark (Standard Prompt)** a
 ├── data/
 │   └── summary.json                           # Sanitized machine-readable Before vs. After metrics dump
 ├── frames/
-│   ├── compare_1202_before_after.png          # 2-panel Before vs. After 4x nearest-neighbor visual comparison
-│   └── {before,after}_1202_f{000,054,064}.png
+│   ├── compare_1205_before_after.png          # 2-panel Before vs. After 4x nearest-neighbor visual comparison
+│   └── {before,after}_1205_f{000,054,064}.png
 └── videos/
-    ├── before_1202.mp4                        # Before (Baseline) clip (seed=1202)
-    └── after_1202.mp4                         # After (Optimized) clip (seed=1202)
+    ├── before_1205.mp4                        # Before (Baseline) clip (seed=1205)
+    └── after_1205.mp4                         # After (Optimized) clip (seed=1205)
 ```

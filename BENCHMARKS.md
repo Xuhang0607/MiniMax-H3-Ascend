@@ -3,7 +3,7 @@
 > **Workload Preconditions**: `8× Ascend 910B4 (32 GiB HBM/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode & disk write** · DP8 with 12 NUMA-pinned CPU cores/card.  
 > **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the **Production Standard-Prompt Benchmark** (`Before` vs. `After`: `1,101.52 clips/h`), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`Before` vs. `After`: `430.73 → 1,093.73 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
 
-![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_1202_before_after.png)
+![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_1205_before_after.png)
 
 ---
 
@@ -123,6 +123,7 @@
 | **After** | `1201` | `34.982 dB` / `0.9344` | `1.2403→1.2454` (`+0.0052` **PASS**) | `99.28%` (**PASS**) | `PASS` / `PASS` | **PASS** (`0.7505 MB / v:0 1.200 Mbps`) | `37.354 dB` / `0.9997` (**PASS**) | **`CONDITIONAL`** (`0`) |
 | **After** | `1202` | `26.091 dB` / `0.8827` | `1.2283→1.2303` (`+0.0019` **PASS**) | `102.62%` (**PASS**) | `PASS` / `PASS` | **PASS** (`0.8058 MB / v:0 1.302 Mbps`) | `30.242 dB` / `0.9982` (**PASS**) | **`CONDITIONAL`** (`0`) |
 | **After** | `1203` | `32.850 dB` / `0.9138` | `1.2039→1.2061` (`+0.0021` **PASS**) | `101.07%` (**PASS**) | `PASS` / `PASS` | **PASS** (`0.8570 MB / v:0 1.393 Mbps`) | `40.425 dB` / `0.9996` (**PASS**) | **`CONDITIONAL`** (`0`) |
+| **After** *(Showcase)* | `1205` | `34.467 dB` / `0.9286` | — | `100.46%` (**PASS**) | `PASS` / `PASS` | **PASS** (`0.7849 MB / v:0 1.264 Mbps`) | `41.644 dB` / `0.9959` (**PASS**) | **`CONDITIONAL`** (`0`) |
 
 > - **`CONDITIONAL (exit 0)`**: Triggered solely because optional heavy perceptual suites (`lpips`, `fvd`, `vbench`) are not installed in the offline container (`SKIP`). Every executed visual, `grid16`, bidirectional sharpness (`[95%, 115%]`), alive, `media_spec_480p`, and audio gate passes **`3/3`**.
 > - **`seed=1202` Visual PSNR (`26.091 dB`)**: Caused by the unmodified Before model emitting an unprompted early stray flash at `f25–f27` (`ΔY=+28.1`), whereas After executes only the prompted mid-clip flash (`f064`).
@@ -154,6 +155,8 @@
 | **After** | `1201` | **8/8 IDENTICAL** | `f5995f3c25632d206c51c2b2ab62a76e` | `2230554139b3e2dfc6825a51ec023719` | **100% MATCH** |
 | **After** | `1202` | **8/8 IDENTICAL** | `3005f8c5e9e7eb5e42a6906b044dae51` | `f918eb7073b9437feaa49ba46dff50c0` | **100% MATCH** |
 | **After** | `1203` | **8/8 IDENTICAL** | `844b9b991c43ccfc27229387efd857ec` | `6944c8bea2435b62dd2b9942dfafec27` | **100% MATCH** |
+| Before *(Showcase)* | `1205` | **8/8 IDENTICAL** | `02c3e5cd65d150da50877b8da48f293a` | `0ef7a347bd08b768fbff93d04cef4934` | Same-session 8/8 |
+| **After** *(Showcase)* | `1205` | **8/8 IDENTICAL** | `c5f7f78d2b3b7fa9bae32d4d8d4bcad9` | `fb48d74a4212cf91f7fea401570b6627` | Same-session 8/8 |
 
 ---
 

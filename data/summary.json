@@ -1009,10 +1009,10 @@
       }
     },
     "compare_before_after_image_meta": {
-      "file": "frames/compare_1202_before_after.png",
+      "file": "frames/compare_1205_before_after.png",
       "source_frames": [
-        "frames/before_1202_f054.png",
-        "frames/after_1202_f054.png"
+        "frames/before_1205_f054.png",
+        "frames/after_1205_f054.png"
       ],
       "crop_box": [
         368,
@@ -1026,6 +1026,29 @@
         1212,
         754
       ]
+    },
+    "showcase_seed_1205": {
+      "qgate_verdict": "CONDITIONAL",
+      "qgate_exit": 0,
+      "psnr_db": 34.467,
+      "ssim": 0.9286,
+      "bidir_sharpness_pct": 100.46,
+      "audio_psnr_db": 41.644,
+      "audio_band_cos": 0.9959,
+      "before": {
+        "size_mb": 0.7508,
+        "v_br_mbps": 1.202,
+        "h264_md5": "02c3e5cd65d150da50877b8da48f293a",
+        "wav_md5": "0ef7a347bd08b768fbff93d04cef4934",
+        "8card_identical": true
+      },
+      "after": {
+        "size_mb": 0.7849,
+        "v_br_mbps": 1.264,
+        "h264_md5": "c5f7f78d2b3b7fa9bae32d4d8d4bcad9",
+        "wav_md5": "fb48d74a4212cf91f7fea401570b6627",
+        "8card_identical": true
+      }
     }
   }
 }
