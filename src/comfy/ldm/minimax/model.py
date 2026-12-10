@@ -135,6 +135,93 @@ def _h3_fused_qkv_rope_summary():
     ), flush=True)
 
 
+_H3_FUSED_MOD_NORM_STATS = {"mod_norm_hits": 0, "fallback_hits": 0}
+_H3_2A_OP = None
+_H3_2A_TRIED = False
+
+
+def _h3_fused_mod_norm_summary():
+    print("[H3_DIT_FUSED_MOD_NORM] summary: enabled=%s mod_norm_hits=%d fallback_hits=%d" % (
+        os.environ.get("H3_DIT_FUSED_MOD_NORM", "0"),
+        _H3_FUSED_MOD_NORM_STATS["mod_norm_hits"],
+        _H3_FUSED_MOD_NORM_STATS["fallback_hits"],
+    ), flush=True)
+
+
+def _h3_2a_op():
+    global _H3_2A_OP, _H3_2A_TRIED
+    if os.environ.get("H3_DIT_FUSED_MOD_NORM", "0") != "1":
+        return None
+    if not _H3_2A_TRIED:
+        _H3_2A_TRIED = True
+        try:
+            import importlib.util
+            so_path = os.environ.get(
+                "H3_DIT_FUSED_MOD_NORM_SO",
+                "/data/reports/phase8_2a_mod_norm/build/phase8_2a_mod_norm.so",
+            )
+            spec = importlib.util.spec_from_file_location("phase8_2a_mod_norm", so_path)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                if hasattr(mod, "fused_gate_add_rms_norm_mod"):
+                    _H3_2A_OP = mod
+        except Exception:
+            _H3_2A_OP = None
+    return _H3_2A_OP
+
+
+def _h3_merge_mod_segments(segments):
+    merged = []
+    for a, b, row in segments:
+        if a >= b:
+            continue
+        if merged and merged[-1][2] == row and merged[-1][1] == a:
+            merged[-1] = (merged[-1][0], b, row)
+        else:
+            merged.append((a, b, row))
+    return merged
+
+
+def _h3_fused_mod_norm(op2a, x, y, norm_mod, gate, scale, shift, mod_segs):
+    if (
+        op2a is not None
+        and len(mod_segs) > 0
+        and len(mod_segs) <= 12
+        and x.dim() == 2
+        and x.shape[1] == 5376
+        and y.shape == x.shape
+        and x.dtype == torch.bfloat16
+        and y.dtype == torch.bfloat16
+        and x.device.type == "npu"
+        and x.is_contiguous()
+        and y.is_contiguous()
+        and norm_mod.weight is not None
+        and len(getattr(norm_mod, "weight_function", ())) == 0
+        and len(getattr(norm_mod, "bias_function", ())) == 0
+        and gate.dtype in (torch.float32, torch.bfloat16)
+        and scale.dtype == gate.dtype
+        and shift.dtype == gate.dtype
+        and gate.device == x.device
+    ):
+        with comfy.ops.CastBiasWeightContext(norm_mod, x, offloadable=True) as (nw, _):
+            if (
+                nw is not None
+                and nw.dtype == torch.bfloat16
+                and nw.is_contiguous()
+                and nw.numel() == 5376
+                and nw.device == x.device
+            ):
+                eps = float(getattr(norm_mod, "eps", 1e-5) or 1e-5)
+                _H3_FUSED_MOD_NORM_STATS["mod_norm_hits"] += 1
+                return op2a.fused_gate_add_rms_norm_mod(
+                    x, y, nw,
+                    gate.contiguous(), scale.contiguous(), shift.contiguous(),
+                    mod_segs, eps,
+                )
+    return None
+
+
 def _h3_b2_op():
     global _H3_B2_OP, _H3_B2_TRIED
     if os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0") != "1":
@@ -1210,10 +1297,45 @@ class MiniMaxH3Model(nn.Module):
         # blocks
         patches_replace = transformer_options.get("patches_replace", {})
         blocks_replace = patches_replace.get("dit", {})
+        op2a = _h3_2a_op() if (
+            os.environ.get("H3_DIT_FUSED_MOD_NORM", "0") == "1"
+            and len(blocks_replace) == 0
+            and sp_context is None
+            and not comfy.model_management.in_training
+            and torch_npu is not None
+            and dtype == torch.bfloat16
+            and device.type == "npu"
+        ) else None
+        merged_mod_segs = _h3_merge_mod_segments(mod_segments) if op2a is not None else None
+        pending_mlp = None
         prefetch_queue = comfy.model_prefetch.make_prefetch_queue(list(self.blocks), device, transformer_options)
         for i, block in enumerate(self.blocks):
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, block)
-            if ("double_block", i) in blocks_replace:
+            if op2a is not None:
+                shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = block.adaln_proj(t_emb)
+                if pending_mlp is not None:
+                    gate_prev, mlp_prev = pending_mlp
+                    pending_mlp = None
+                    h_mod = _h3_fused_mod_norm(op2a, h, mlp_prev, block.norm1, gate_prev, scale_msa, shift_msa, merged_mod_segs)
+                    if h_mod is None:
+                        _H3_FUSED_MOD_NORM_STATS["fallback_hits"] += 1
+                        h = _mod_gate(h, gate_prev, mlp_prev, mod_segments)
+                        h_mod = _mod_scale_shift(block.norm1(h), shift_msa, scale_msa, mod_segments)
+                    del gate_prev, mlp_prev
+                else:
+                    h_mod = _mod_scale_shift(block.norm1(h), shift_msa, scale_msa, mod_segments)
+                attn_out = block.attn(h_mod, rope_freqs=rope_freqs, transformer_options=transformer_options)
+                del h_mod
+                h_mod = _h3_fused_mod_norm(op2a, h, attn_out, block.norm2, gate_msa, scale_mlp, shift_mlp, merged_mod_segs)
+                if h_mod is None:
+                    _H3_FUSED_MOD_NORM_STATS["fallback_hits"] += 1
+                    h = _mod_gate(h, gate_msa, attn_out, mod_segments)
+                    h_mod = _mod_scale_shift(block.norm2(h), shift_mlp, scale_mlp, mod_segments)
+                del attn_out
+                mlp_out = block.mlp(h_mod)
+                del h_mod
+                pending_mlp = (gate_mlp, mlp_out)
+            elif ("double_block", i) in blocks_replace:
                 def block_wrap(args):
                     return {"img": block(args["img"], args["t_emb"], args["mod_segments"], args["rope_freqs"],
                                          transformer_options=args["transformer_options"])}
@@ -1223,6 +1345,11 @@ class MiniMaxH3Model(nn.Module):
                     {"original_block": block_wrap})["img"]
             else:
                 h = block(h, t_emb, mod_segments, rope_freqs, transformer_options=transformer_options)
+        if pending_mlp is not None:
+            gate_prev, mlp_prev = pending_mlp
+            pending_mlp = None
+            h = _mod_gate(h, gate_prev, mlp_prev, mod_segments)
+            del gate_prev, mlp_prev
         if prefetch_queue is not None:
             comfy.model_prefetch.prefetch_queue_pop(prefetch_queue, device, None)
         print("[H3_DIT_BNSD_V3] enabled=%s bnsd_v3_hits=%d fallback_hits=%d" % (
@@ -1258,6 +1385,12 @@ class MiniMaxH3Model(nn.Module):
                 os.environ.get("H3_DIT_FUSED_QKV_ROPE", "0"),
                 _H3_FUSED_QKV_ROPE_STATS["b2_hits"],
                 _H3_FUSED_QKV_ROPE_STATS["fallback_hits"],
+            ), flush=True)
+        if os.environ.get("H3_DIT_FUSED_MOD_NORM", "0") == "1":
+            print("[H3_DIT_FUSED_MOD_NORM] enabled=%s mod_norm_hits=%d fallback_hits=%d" % (
+                os.environ.get("H3_DIT_FUSED_MOD_NORM", "0"),
+                _H3_FUSED_MOD_NORM_STATS["mod_norm_hits"],
+                _H3_FUSED_MOD_NORM_STATS["fallback_hits"],
             ), flush=True)
 
         if sp_context is not None:

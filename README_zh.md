@@ -6,11 +6,13 @@
 
 ![Before vs. After 画质对比（4× 最近邻局部放大）](frames/compare_before_after.png)
 
-> **核心实测（`Before` → `After`）**
-> - **生产基准（标准提示词，`Before` vs. `After`）**：后 40 热条落盘吞吐 **`435.6` → `1,101.52 条/h`**（跨会话累计提速 **`2.529×`**；公式稳态 **`1,153.12 条/h`** [`2.556×`]；单条中位耗时 **`63.85 s` → `24.9757 s`**，`T_denoise = 20.1076 s`；7 卡进入 `24.85–25.07 s`、NPU 6 `25.71 s` 为 DP8 同步栅栏；8 卡 Peak HBM **`30,354 MiB`**；热态慢步 **`0/120`**；**`48/48` H.264 与 WAV PCM MD5 逐字节一致**）。
+> **核心实测（`Before` → `After`，终极封板 `6E-D-CLEAN+P16`）**
+> - **生产基准（标准提示词 `h3_480p_4step.api.json`，`Before` vs. `After`）**：
+>   - **同步分轮 8 卡直比（`P15 → +P16`，48 vs. 48）**：后 40 热条落盘吞吐 **`435.6` → `1,118.34 条/h`**（跨会话累计提速 **`2.567×`**；同会话 `+1.37%`，`5/5` 热轮全胜）；全 48 条含冷启 **`901.12 条/h`**（`191.762 s`，首破 `900`）；公式稳态 **`1,178.28 条/h`**（**`2.612×`**，单条中位 **`63.85 s` → `24.4425 s`**、`T_denoise = 19.5832 s`、`med_s24 = 4.8457 s`）；7 卡进入 `24.24–24.59 s`、NPU 6 `25.30 s` 为 DP8 同步栅栏；8 卡 Peak HBM **`30,362 MiB`**；热态慢步 **`0/120`**；**`48/48` H.264 与 WAV PCM MD5 逐字节一致**。
+>   - **1A 全局抢单异步连续队列长压（160 热条，零改 ComfyUI 源码）**：满载稳态窗口（`152` 条 / `471.535 s`）实测 **`1,160.46 条/h`**（跨会话对照 Step 0 **`2.664×`**；较同步分轮 `+42.12 条/h / +3.77%`）；全 160 条 **`1,116.50 条/h`**（`med_Total = 24.4672 s`、`121 AudioVAE = 0.1028 s`）；**`0/480`** 慢步；**`0 OOM`**；**`160/160 ffprobe PASS`**；三套算子累计 **`122,640`（`12.2 万+`）次调用零回退**。
 > - **公开可播放样片基准（`AV-SYNC-PROBE`，同会话 8 卡 `Before` vs. `After`，96 条）**：后 40 热条落盘吞吐 **`430.73` → `1,093.73 条/h`**（**`2.539×`**，`+153.92%`；公式稳态 **`1,147.42 条/h`**，**`2.579×`**；单条热中位 **`64.7212 s` → `25.0998 s`**；8 卡 Peak HBM **`31,707` → `30,403 MiB`**，净降 `1,304 MiB`；慢步 **`0/120`**；**8/8 卡 H.264 与 WAV PCM MD5 逐字节一致**）。
 > - **统一测试口径**：`8× Ascend 910B4（32 GiB/卡）` · `864×480` · `107 帧 @ 24 fps（4.458 s）` · `4-step Turbo LoRA` · **`T_cond = 0`（同 Prompt 与首尾帧命中条件缓存、换 seed）** · **计入 H.264/AAC MP4 编码与落盘**。
-> - **换 Prompt 与动态 `S` 重载安全（单卡 NPU 1 压测）**：切换新 Prompt 完整触发 DiT 卸载与 **`25.9 GB`（`25,883.83 MB`）Qwen3-VL 文本编码器重载**——多轮切换与动态 `S`（`310→160→310`）全程 **`0 OOM`**，热态 `measure` 峰值显存反降 **`-618.9 ~ -828.8 MiB`**（`25,772.6–25,773.0 MiB` vs. `26,601.8 MiB`），紧接热轮立即恢复至 **`24.8188 s`**（`0` 慢步）。
+> - **换 Prompt 与动态 `S` 重载安全（单卡 NPU 1 压测）**：切换新 Prompt 完整触发 DiT 卸载与 **`25.9 GB`（`25,883.83 MB`）Qwen3-VL 文本编码器重载**——多轮切换与动态 `S`（`310→160→310`）全程 **`0 OOM`**，P16 原地写回使热态 `measure` 峰值显存反降 **`-1,446.1 ~ -1,462.1 MiB`**（`24.31–24.93 GiB` vs. `25.77–26.39 GiB`），紧接热轮立即恢复（`< 24.6 s`、`0` 慢步）。
 
 ---
 
@@ -49,7 +51,8 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
    - **昇腾 NPU 基础融合算子（源码默认开启）**：用 `torch_npu.npu_rms_norm`、`torch_npu.npu_swiglu`（`_NpuFusedActivations`）、`torch_npu.npu_rotary_mul`（RoPE）和 `torch_npu.npu_prompt_flash_attention`（`H3_PFA=1` 回退路径）替换原生未融合 PyTorch 算子。
    - **W8A8 INT8 动态量化与 NZ 权重重排**：开启 `torch_npu.npu_dynamic_quant` + `QuantBatchMatmulV3`（`H3_INT8_DQ=1`），并通过 `torch_npu.npu_format_cast` 将 DiT 主干线性层权重转换为昇腾 NZ 格式（`H3_W8A8_NZ=1`）。
    - **DiT 专属 BF16 FIA 与 RoPE 对齐**：将 DiT 注意力升级为 BF16 `torch_npu.npu_fused_infer_attention_score`（`H3_DIT_FIA=dit_only`，避开 2 层 RefinerBlock 保护音质），叠加 `bnsd_v3` 布局（`H3_DIT_FIA_LAYOUT=bnsd_v3`）与 RoPE head-dim 128 对齐补齐（`H3_DIT_ROPE_PAD128=1`）。
-   - **自研 Ascend C `b2_qkv_norm_rope` 融合核与生命周期瘦身（`15_dit_fused_qkv_rope.patch`，`H3_DIT_FUSED_QKV_ROPE=1`）**：将 DiT `Q/K RMSNorm + Split-Half 3D RoPE + BNSD Transpose + Pad128` 融合为单核原地写回（`h3_qkv_norm_rope_kernel.cpp`、`host_bind.cpp`、`CMakeLists.txt`），并立即释放 `qkv` / `qn, kn, vb`（提前释放 `1.20 GiB` 瞬态显存）。单测 **`100.00000% 0-ULP`**（`107.57M` 元素 `0 diff`）、**`9,600/9,600`** 命中 `0` 回退、**`48/48` H.264 与 WAV PCM MD5 逐字节一致**、`T_denoise` 净降 **`-0.7754 s`（`-3.71%`）**。
+   - **自研 Ascend C `b2_qkv_norm_rope` 融合核与生命周期瘦身（`15_dit_fused_qkv_rope.patch`，`H3_DIT_FUSED_QKV_ROPE=1`）**：将 DiT `Q/K RMSNorm + Split-Half 3D RoPE + BNSD Transpose + Pad128` 融合为单核原地写回（`h3_qkv_norm_rope_kernel.cpp`、`host_bind.cpp`、`CMakeLists.txt`），并立即释放 `qkv` / `qn, kn, vb`（提前释放 `1.20 GiB` 瞬态显存）。单测 **`100.00000% 0-ULP`**（`107.57M` 元素 `0 diff`）、**`9,600/9,600`** 命中 `0` 回退、**`48/48` H.264 与 WAV PCM MD5 逐字节一致**。
+   - **自研 Ascend C `phase8_2a_mod_norm` 融合核与原地写回（`16_dit_fused_mod_norm.patch`，`H3_DIT_FUSED_MOD_NORM=1`）**：将 DiT `RMSNorm/LayerNorm + AdaLN Modulate` 融合为单核原地写回（`h3_mod_norm_kernel.cpp`、`host_bind.cpp`、`CMakeLists.txt`）。单测 **`100% 0-ULP`**、**`48/48` H.264 与 WAV PCM MD5 逐字节一致**、NPU 1 热态显存反降 `-1.46 GiB`（`24.31–24.93 GiB`），`T_denoise` 首破 `20 s` 至 **`19.5832 s`**。
 2. **尾延迟根因排查与治理（`model.py`）**：
    - 慢步遥测证实：NPU 1 偶发慢轮表现为 FIA 外部数据搬入耗时拉长（`27.28 → 46.00 ms`），Cube/Vector 计算核时持平，224 个采样点全部维持 `1650 MHz / reason=0`——据此**排除早期板级功耗墙节流假设**。
    - 跨请求常驻复用约 `205 MiB` 的 FIA `.out()` 输出缓冲（`H3_DIT_FIA_PERSIST_OUT=1`），消除 `empty_cache()` 引起的缓冲抖动，将 NPU 1 热极差从 `1.14 s` 收敛至 **`0.11 s`**，达成 **`0/120` 慢步**且音画逐字节无损。*（`empty_cache()` 释放物理段后的物理页 / HBM Bank 重映射作为工作假设单列，驱动层尚无直接探针实证。）*
@@ -82,6 +85,7 @@ Use minimal, sparse sound design with no vocals and no background music. At the 
 | 7 | [07_nodes_stream_encode.patch](patches/07_nodes_stream_encode.patch)（`+42` 行） | `comfy_extras/nodes_minimax_h3.py` | 模型常驻（`H3_KEEP_MODEL=1`）与解码到编码流式交接（`H3_STREAM_ENCODE=1`） |
 | 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch)（`+101` 行） | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *（可选）* 设备侧逐拍耗时（`H3_DEVICE_STEPS`）与 NPU Profiler（`H3_PROFILE_DIR`）埋点 |
 | 9 | [15_dit_fused_qkv_rope.patch](patches/15_dit_fused_qkv_rope.patch) | `comfy/ldm/minimax/model.py` *（叠加于 01 之上）* | 自研 Ascend C `b2_qkv_norm_rope` 融合核接入（`H3_DIT_FUSED_QKV_ROPE`）与 `1.20 GiB` 显存生命周期瘦身 |
+| 10 | [16_dit_fused_mod_norm.patch](patches/16_dit_fused_mod_norm.patch) | `comfy/ldm/minimax/model.py` *（叠加于 15 之上）* | 自研 Ascend C `phase8_2a_mod_norm` 融合核接入（`H3_DIT_FUSED_MOD_NORM`）与原地写回 |
 
 ```bash
 # 方式 A：在干净上游 ComfyUI 根目录按序应用 Before -> After 补丁
@@ -93,9 +97,9 @@ done
 # 方式 B：直接覆盖完整优化源码文件
 cp -r /path/to/repo/src/* /path/to/ComfyUI/
 
-# 编译自研 Ascend C 融合核（纯源码位于 ascendc/b2_qkv_norm_rope/，需 CANN 8.5.0）
-cd /path/to/repo/ascendc/b2_qkv_norm_rope
-cmake -B build && cmake --build build -j
+# 编译两套自研 Ascend C 融合核（纯源码位于 ascendc/，需 CANN 8.5.0）
+(cd /path/to/repo/ascendc/b2_qkv_norm_rope && cmake -B build && cmake --build build -j)
+(cd /path/to/repo/ascendc/phase8_2a_mod_norm && cmake -B build && cmake --build build -j)
 
 # 启用 After 全量优化开关（取消环境变量即秒级回退默认基线）
 source /path/to/repo/configs/optimized.env
@@ -112,19 +116,19 @@ python3 /path/to/repo/scripts/qgate.py selftest
 
 ### 4.1 生产基准 — 标准提示词（`Before` vs. `After`）
 
-| 指标 / 口径 | Before（原生基线） | **After（完整优化）** | 提速 / 净变化 |
-|---|---:|---:|---:|
-| ① `warm0` 冷启墙钟（8 条） | — | **`63.0 s`** | — |
-| ② **后 40 热条墙钟（含 MP4 落盘）** | — | **`130.729 s`** | 5 轮热墙钟 `25.7–26.4 s` |
-| ② **后 40 热条吞吐（`条/h`，`T_cond=0`）** | `435.6` *（48 条基线）* | **`1,101.52`** | **`2.529×`** *（跨会话；同场 `+1.57%` vs. P14）* |
-| ③ 全 48 条含冷启吞吐（`条/h`） | `435.6` | **`891.97`**（`193.729 s`） | **`2.048×`** |
-| ④ 公式稳态吞吐（`8×3600 / med_Total`） | `~451` | **`1,153.12`** | **`2.556×`**（`63.85 / 24.9757 s`） |
-| 单条热中位耗时（`Total`） | `63.85 s` *（均值）* | **`24.9757 s`** | **`-38.87 s`（`-60.9%`）** |
-| ↳ `T_denoise` / `122` Video VAE / `121` Audio VAE / `T_encode` | — | **`20.1076` / `4.2084` / `0.2767` / `0.4320 s`** | 热态 `offload = 0.0000 s` |
-| 8 卡 Peak HBM Device（`MiB`） | — | **`30,354 MiB`** | `0 OOM`（单卡热态 `-618.9 ~ -828.8 MiB`） |
-| 热态慢步（`s24 > med + 0.35 s`） | — | **`0/120`（`0.00%`）** | NPU 1 极差 **`0.0264 s`** |
-| 整机 8 卡功耗 均值 / 峰值（`W`） | — | **`2,110.2` / `2,713.7 W`** | — |
-| 画质与零损 MD5 | 洁净（`grid16 1.250–1.258`） | **`33.63–35.05 dB` / SSIM `0.916–0.936` / `grid16 1.248–1.258`** | **`100% 0-ULP`**（`107.57M` 元素）+ **`48/48` 逐字节同 MD5** |
+| 指标 / 口径 | Before（原生基线） | **After（`6E-D-CLEAN+P16` 同步分轮）** | **After（1A 异步队列 160 热条）** | 提速 / 净变化 |
+|---|---:|---:|---:|---:|
+| ① `warm0` 冷启墙钟（8 条） | — | **`63.0 s`** | `65.75 s` | — |
+| ② **热态墙钟（含 MP4 落盘）** | — | **`128.762 s`** *（40 条，`5/5` 全胜）* | **`471.535 s`** *（152 条满载窗）* | 全 160 条 `515.896 s` |
+| ② **热态吞吐（`条/h`，`T_cond=0`）** | `435.6` *（48 条基线）* | **`1,118.34`** | **`1,160.46`** *（全 160 条 `1,116.50`）* | **`2.567×`** 同步 / **`2.664×`** 异步 |
+| ③ 全 48 条含冷启吞吐（`条/h`） | `435.6` | **`901.12`**（`191.762 s`） | — | **`2.069×`** *（首破 `900`）* |
+| ④ 公式稳态吞吐（`8×3600 / med_Total`） | `~451` | **`1,178.28`** | `1,177.09` | **`2.612×`**（`63.85 / 24.4425 s`） |
+| 单条热中位耗时（`Total`） | `63.85 s` *（均值）* | **`24.4425 s`** | `24.4672 s` | **`-39.41 s`（`-61.7%`）** |
+| ↳ `T_denoise` / `122` VVAE / `121` AVAE / `T_encode` | — | **`19.5832` / `4.1940` / `0.2848` / `0.4330 s`** | `19.6322` / `4.1883` / `0.1028` / `0.4394 s` | 热态 `offload = 0.0000 s` |
+| 8 卡 Peak HBM Device（`MiB`） | — | **`30,362 MiB`** | `30,363 MiB` | `0 OOM`（NPU 1 热态 `-1.46 GiB`） |
+| 热态慢步（`s24 > med + 0.35 s`） | — | **`0/120`（`0.00%`）** | **`0/480`（`0.00%`）** | `med_s24 = 4.8457 / 4.8418 s` |
+| 整机 8 卡功耗 均值 / 峰值（`W`） | — | **`2,104.0` / `2,745.8 W`** | `2,298.5 / 2,762.7 W` | — |
+| 画质、零损 MD5 与算子命中 | 洁净（`grid16 1.250–1.258`） | **`48/48` 逐字节同 MD5（vs. P15）** | **`160/160 ffprobe PASS`** | 双核 **`100% 0-ULP`** · **`12.2 万+` 次 `0` 回退** |
 
 ### 4.2 公开样片同会话基准 — `AV-SYNC-PROBE`（同会话 8 卡 `Before` vs. `After`，96 条）
 
@@ -187,10 +191,15 @@ python3 /path/to/repo/scripts/qgate.py selftest
 │   ├── ...
 │   ├── 08_turbo_sampler_telemetry.patch
 │   ├── 15_dit_fused_qkv_rope.patch            # 补丁 15：自研 Ascend C 融合核与显存生命周期瘦身
+│   ├── 16_dit_fused_mod_norm.patch            # 补丁 16：自研 Ascend C 2A ModNorm 融合核与原地写回
 │   └── SHA256SUMS.txt
 ├── ascendc/
-│   └── b2_qkv_norm_rope/                      # 自研 Ascend C 纯源码目录（无二进制产物）
-│       ├── h3_qkv_norm_rope_kernel.cpp
+│   ├── b2_qkv_norm_rope/                      # 自研 Ascend C 纯源码目录（无二进制产物）
+│   │   ├── h3_qkv_norm_rope_kernel.cpp
+│   │   ├── host_bind.cpp
+│   │   └── CMakeLists.txt
+│   └── phase8_2a_mod_norm/                    # 自研 Ascend C 2A 纯源码目录（无二进制产物）
+│       ├── h3_mod_norm_kernel.cpp
 │       ├── host_bind.cpp
 │       └── CMakeLists.txt
 ├── src/                                       # 完整可直接覆盖的 ComfyUI 优化后源码
@@ -200,6 +209,7 @@ python3 /path/to/repo/scripts/qgate.py selftest
 │   ├── comfy_extras/nodes_minimax_h3.py
 │   └── custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py
 ├── scripts/
+│   ├── bench_1a_workstealing.py               # 8 卡 1A 全局抢单异步连续队列长压脚本
 │   └── qgate.py                               # 质量门禁脚本（PSNR/SSIM、grid16、双向锐度、媒体规格、音频）
 ├── data/
 │   └── summary.json                           # 脱敏后的机器可读 Before vs. After 完整评测数据
