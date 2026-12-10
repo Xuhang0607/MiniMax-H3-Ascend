@@ -6,10 +6,13 @@ Complete source code, unified **Before → After** patches, runtime configuratio
 
 ![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_before_after.png)
 
-> **Key Results (`Before` → `After`, Final Seal `6E-D-CLEAN+P16`)**
-> - **Production Benchmark (Standard Prompt `h3_480p_4step.api.json`, `Before` vs. `After`)**:
->   - **Synchronous 8-Card Batched Rounds (`P15 → +P16`, 48 vs. 48)**: Post-40 hot throughput **`435.6` → `1,118.34 clips/h`** (**`2.567×`** cumulative speedup; `+1.37%` vs. P15, `5/5` round wins); all-48 incl. cold start **`901.12 clips/h`** (`191.762 s`, first time `> 900`); formula steady-state **`1,178.28 clips/h`** (**`2.612×`**, median latency **`63.85 s` → `24.4425 s/clip`**, `T_denoise = 19.5832 s`, `med_s24 = 4.8457 s`); 7 cards at `24.24–24.59 s` with NPU 6 at `25.30 s` DP8 sync barrier; 8-card peak HBM **`30,362 MiB`**; **`0/120`** slow steps; **`48/48` bit-identical H.264 & WAV PCM MD5s** vs. P15.
->   - **Continuous Async Work-Stealing Queue (`1A`, 160 Hot Clips, Zero ComfyUI Source Changes)**: Full-load steady-state window (`152` clips / `471.535 s`) **`1,160.46 clips/h`** (**`2.664×`** vs. Step 0 `435.6/h`; `+42.12 clips/h / +3.77%` over sync rounds); all-160 **`1,116.50 clips/h`** (`med_Total = 24.4672 s`, `121 AudioVAE = 0.1028 s`); **`0/480`** slow steps; **`0 OOM`**; **`160/160 ffprobe PASS`**; **`122,640` (`122k+`)** combined operator calls across 3 kernels with **`0` fallbacks**.
+> **Key Results (`Before` → `After`, Dual-Mode Production Release)**
+> - **Mode 1 — DP8 Same-Prompt / High-Locality (`Before` vs. `After`, `T_cond = 0`)**:
+>   - **Synchronous 8-Card Batched Rounds (`48` vs. `48`)**: Post-40 hot throughput **`435.6` → `1,118.34 clips/h`** (**`2.567×`** speedup); all-48 incl. cold start **`901.12 clips/h`** (`191.762 s`, `> 900`); formula steady-state **`1,178.28 clips/h`** (**`2.612×`**, median latency **`63.85 s` → `24.4425 s/clip`**, `T_denoise = 19.5832 s`, `med_s24 = 4.8457 s`); 7 cards at `24.24–24.59 s` with NPU 6 at `25.30 s` DP8 sync barrier; 8-card peak HBM **`30,362 MiB`**; **`0/120`** slow steps; **`48/48` bit-identical H.264 & WAV PCM MD5s**.
+>   - **Continuous Async Work-Stealing Queue (`1A`, 160 Hot Clips, Zero ComfyUI Source Changes)**: Full-load steady-state window (`152` clips / `471.535 s`) **`1,160.46 clips/h`** (**`2.664×`** vs. Before `435.6/h`; `+42.12 clips/h / +3.77%` over sync rounds); all-160 **`1,116.50 clips/h`** (`med_Total = 24.4672 s`, `121 AudioVAE = 0.1028 s`); **`0/480`** slow steps; **`0 OOM`**; **`160/160 ffprobe PASS`**; **`122,640` (`122k+`)** combined operator calls across 3 kernels with **`0` fallbacks**.
+> - **Mode 2 — `1B` Heterogeneous `1 TE + 7 DiT` Full-Random Multi-Prompt Production (`17_remote_te_hetero.patch` + `te_resident_server.py` + `Lookahead=4`)**:
+>   - **Same-Set 24 Distinct Prompts (DP8 vs. `1B`)**: Disk-saved throughput **`321.53` → `777.13 clips/h`** (**`2.417×`**), **`24/24` bit-identical H.264 & WAV PCM MD5s** (`24/24 ffprobe PASS`), `med_Total` **`75.05` → `25.49 s`** (**`-66.0%`**), `T_cond` **`46.19` → `0.47 s`** (**`-99.0%`**), `P99` **`129.18` → `39.48 s`** (**`-69.4%`**), Host RAM peak **`759.09` → `92.10 GiB`** (**`-87.9%`**), **`0`** hot DiT offloads, **`0 OOM`**.
+>   - **80 Fresh Uncached Distinct Prompts Sustained Stress**: Disk-saved **`881.16 clips/h`** (`T_wall = 326.84 s`, **`2.740×`** vs. 24-clip DP8 multi-prompt `321.53/h`; `74`-clip steady window `880.09 clips/h`); **`73/73` (`100%`)** Lookahead hit rate from wave 2 (`73/80 = 91.2%` overall); `med_Total = 25.52 s` (`mean = 28.6 s` due to first-time CANN shape caching on dynamic `S`); **`80/80 ffprobe PASS`**, **`0`** hot DiT offloads, **`0 OOM`**.
 > - **Public Playable Showcase (`AV-SYNC-PROBE`, Same-Session 8-Card `Before` vs. `After`, 96 Clips)**: Post-40 hot throughput **`430.73` → `1,093.73 clips/h`** (**`2.539×`**, `+153.92%`; formula steady-state **`1,147.42 clips/h`**, **`2.579×`**; median latency **`64.7212 s` → `25.0998 s/clip`**; peak HBM **`31,707` → `30,403 MiB`**, `-1,304 MiB`; **`0/120`** slow steps; **`8/8` cards bit-identical H.264 & WAV PCM MD5s** matching the playable clips in `videos/`).
 > - **Workload Scope**: `8× Ascend 910B4 (32 GiB/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode and disk write**.
 > - **Prompt-Switch & Dynamic `S` Memory Safety (Single-Card NPU 1 Stress Test)**: Switching prompts triggers full DiT offload and **`25.9 GB` (`25,883.83 MB`) Qwen3-VL text-encoder reload** — **`0 OOM`** across repeated switches and dynamic `S` (`310→160→310`), with P16 in-place write-back dropping hot `measure` peak HBM by **`-1,446.1 ~ -1,462.1 MiB`** (`24.31–24.93 GiB` vs. `25.77–26.39 GiB` pre-P16) and immediate recovery (`< 24.6 s`, `0` slow steps) on the next cached round.
@@ -65,7 +68,10 @@ Every optimization from `Before` (`63.85–64.72 s/clip`) to `After` (`24.98–2
 5. **Model + Dual-VAE HBM Residency & Streamed MP4 Encode (`samplers.py`, `nodes_minimax_h3.py`, `video_types.py`)**:
    - Keeps DiT and both VAEs resident on HBM (`H3_KEEP_MODEL=1`, `H3_KEEP_VAE_RESIDENT=all`, `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`), eliminating hot offload (`0.000 s`) and lowering 8-card peak HBM by **`~1.3 GiB`** (`31,707 → 30,354–30,401 MiB`).
    - Contiguous uint8 staging (`H3_ENCODE_CONTIG_U8=1`), bulk frame conversion (`_bulk_u8_frames`), and streamed MP4 encoding (`StreamH264Encoder`, `H3_STREAM_ENCODE=1`) overlap `x264` encoding with Video VAE decode, reducing `T_encode` from **`2.39 s → 0.43–0.49 s`**.
-6. **Optional Device-Side Telemetry & NPU Profiler (`custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py`)**:
+6. **Heterogeneous Remote TE & Lookahead=4 Multi-Prompt Scheduling (`nodes_minimax_h3.py`, `scripts/te_resident_server.py`, `scripts/bench_1b_hetero_multi_prompt.py`)**:
+   - Dedicates the slowest DP8 card (NPU 6) to a resident `25.9 GB` Qwen3-VL text-encoder HTTP service (`te_resident_server.py`, `H3_REMOTE_TE_URL`, `H3_TE_CACHE_DIR`), while the 7 faster cards (NPU 0–5, 7) keep DiT+VAE resident and pull jobs asynchronously with `Lookahead=4` pre-encoding.
+   - Eliminates DiT offloading on random multi-prompt workloads (`0` hot DiT offloads, `T_cond` `46.19 → 0.47 s`, Host RAM `759.09 → 92.10 GiB`, `24/24` bit-identical H.264 & WAV PCM MD5s).
+7. **Optional Device-Side Telemetry & NPU Profiler (`custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py`)**:
    - Adds zero-math-impact per-step NPU event timing (`H3_DEVICE_STEPS`) and `torch_npu.profiler` hooks (`H3_PROFILE_DIR`, disabled by default).
 
 ---
@@ -86,6 +92,7 @@ The repository ships **both** complete drop-in optimized source files ([src/](sr
 | 8 | [08_turbo_sampler_telemetry.patch](patches/08_turbo_sampler_telemetry.patch) (`+101` lines) | `custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py` | *(Optional)* Device-side per-step timing (`H3_DEVICE_STEPS`) & NPU profiler (`H3_PROFILE_DIR`) |
 | 9 | [15_dit_fused_qkv_rope.patch](patches/15_dit_fused_qkv_rope.patch) | `comfy/ldm/minimax/model.py` *(on top of 01)* | Custom Ascend C `b2_qkv_norm_rope` fused kernel (`H3_DIT_FUSED_QKV_ROPE`) & `1.20 GiB` HBM lifetime shrink |
 | 10 | [16_dit_fused_mod_norm.patch](patches/16_dit_fused_mod_norm.patch) | `comfy/ldm/minimax/model.py` *(on top of 15)* | Custom Ascend C `phase8_2a_mod_norm` fused kernel (`H3_DIT_FUSED_MOD_NORM`) & in-place write-back |
+| 11 | [17_remote_te_hetero.patch](patches/17_remote_te_hetero.patch) | `comfy_extras/nodes_minimax_h3.py` *(on top of 07)* | Remote resident TE RPC & cache (`H3_REMOTE_TE_URL`, `H3_TE_CACHE_DIR`) for 1B heterogeneous scheduling |
 
 ```bash
 # Option A: Apply unified Before -> After patches onto clean upstream ComfyUI
@@ -130,7 +137,17 @@ To prevent cross-prompt mixing, the **Production Benchmark (Standard Prompt)** a
 | Whole-Machine 8-Card Power Mean / Peak (`W`) | — | **`2,104.0` / `2,745.8 W`** | `2,298.5 / 2,762.7 W` | — |
 | Quality, Zero-Loss MD5 & Operator Hits | Clean (`grid16 1.250–1.258`) | **`48/48` bit-identical MD5 vs. P15** | **`160/160 ffprobe PASS`** | Dual **`100% 0-ULP`** · **`122k+` calls `0` fb** |
 
-### 4.2 Public Playable Showcase — `AV-SYNC-PROBE` (Same-Session 8-Card `Before` vs. `After`, 96 Clips)
+### 4.2 Full-Random Multi-Prompt Production — `1B` Heterogeneous `1 TE + 7 DiT` (`Lookahead=4`)
+
+| Workload | Before / DP8 | **`After` (`1B` 1 TE + 7 DiT)** | Speedup / Delta |
+|---|---:|---:|---:|
+| **Same-Set 24 Distinct Prompts** (`clips/h`, disk-saved) | `321.53` | **`777.13`** | **`2.417×`** · **`24/24` bit-identical MD5** |
+| ↳ `med_Total` / `T_cond` / `P99` (`s`) | `75.05` / `46.19` / `129.18` | **`25.49` / `0.47` / `39.48`** | **`-66.0%`** / **`-99.0%`** / **`-69.4%`** |
+| ↳ Host RAM Peak (`GiB`) / Hot DiT Offloads | `759.09 GiB` | **`92.10 GiB`** / **`0`** | **`-87.9%`** Host RAM · `0 OOM` |
+| **80 Fresh Uncached Distinct Prompts** (`clips/h`, disk-saved) | `321.53` *(24-clip DP8)* | **`881.16`** (`326.84 s`) | **`2.740×`** *(74-clip steady `880.09/h`)* |
+| ↳ Lookahead Hit / `med_Total` vs. `mean` (`s`) | — | **`73/73 (100%)`** wave 2+ (`91.2%` total) | `25.52 s` med / `28.6 s` mean *(dynamic `S` CANN cache)* · `80/80 ffprobe PASS` |
+
+### 4.3 Public Playable Showcase — `AV-SYNC-PROBE` (Same-Session 8-Card `Before` vs. `After`, 96 Clips)
 
 *All 96 clips (`48 Before + 48 After`) were executed sequentially in the same session on 8× Ascend 910B4 (`After` with full `configs/optimized.env` incl. AudioVAE Polyphase and custom Ascend C `b2_qkv_norm_rope`), producing `8/8` bit-identical H.264 & WAV PCM MD5s matching `videos/`.*
 
@@ -185,13 +202,15 @@ To prevent cross-prompt mixing, the **Production Benchmark (Standard Prompt)** a
 ├── README_zh.md                               # Chinese write-up & Before vs. After benchmark summary
 ├── BENCHMARKS.md                              # Complete 8-card Before vs. After tables, NPU 0–7, ffprobe, qgate & MD5
 ├── configs/
-│   └── optimized.env                          # Active After runtime environment flags
+│   ├── optimized.env                          # Active After runtime environment flags
+│   └── h3_480p_4step_no_clip.api.json         # No-CLIP API workflow for 1B remote TE mode
 ├── patches/
 │   ├── 01_dit_model_opt.patch                 # Unified Before -> After patches (git apply -p1)
 │   ├── ...
 │   ├── 08_turbo_sampler_telemetry.patch
 │   ├── 15_dit_fused_qkv_rope.patch            # Patch 15: Ascend C B2 kernel + HBM lifetime shrink
 │   ├── 16_dit_fused_mod_norm.patch            # Patch 16: Ascend C 2A ModNorm kernel + in-place write-back
+│   ├── 17_remote_te_hetero.patch              # Patch 17: Remote resident TE RPC for 1B heterogeneous mode
 │   └── SHA256SUMS.txt
 ├── ascendc/
 │   ├── b2_qkv_norm_rope/                      # Pure-source custom Ascend C kernel (no binaries)
@@ -210,6 +229,8 @@ To prevent cross-prompt mixing, the **Production Benchmark (Standard Prompt)** a
 │   └── custom_nodes/ComfyUI-MiniMax-H3-Turbo/__init__.py
 ├── scripts/
 │   ├── bench_1a_workstealing.py               # 8-card async work-stealing queue stress script (1A)
+│   ├── bench_1b_hetero_multi_prompt.py        # 1B heterogeneous Lookahead=4 multi-prompt benchmark
+│   ├── te_resident_server.py                  # Resident Qwen3-VL TE HTTP server (NPU 6)
 │   └── qgate.py                               # Quality gate (PSNR/SSIM, grid16, bidir sharpness, media spec, audio)
 ├── data/
 │   └── summary.json                           # Sanitized machine-readable Before vs. After metrics dump

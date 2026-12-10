@@ -1,0 +1,154 @@
+--- a/comfy_extras/nodes_minimax_h3.py
++++ b/comfy_extras/nodes_minimax_h3.py
+@@ -81,6 +81,73 @@
+     return samples.movedim(1, -1)
+ 
+ 
++
++def compute_h3_te_cache_key(prompt: str, images: list) -> str:
++    import hashlib
++    h = hashlib.sha256()
++    h.update(prompt.encode("utf-8"))
++    h.update(len(images).to_bytes(4, "little"))
++    for img in images:
++        t = img.detach().cpu().contiguous()
++        h.update(repr(tuple(t.shape)).encode("utf-8"))
++        h.update(str(t.dtype).encode("utf-8"))
++        h.update(t.reshape(-1).view(torch.uint8).numpy().tobytes())
++    return h.hexdigest()
++
++
++def prepare_h3_te_images(width: int, height: int, first_frame=None, last_frame=None) -> list:
++    images = []
++    if first_frame is not None:
++        images.append(_resize(first_frame[:1], width, height, "disabled"))
++    if last_frame is not None:
++        images.append(_resize(last_frame[:1], width, height, "center"))
++    return images
++
++
++def _remote_te_encode(remote_url: str, cache_dir: str, cache_key: str, prompt: str, images: list):
++    import json
++    import os
++    import threading
++    import urllib.request
++    t0 = time.perf_counter()
++    os.makedirs(cache_dir, exist_ok=True)
++    cache_path = os.path.join(cache_dir, f"{cache_key}.pt")
++    if os.path.isfile(cache_path):
++        cond = torch.load(cache_path, map_location="cpu", weights_only=False)
++        try:
++            os.utime(cache_path, None)
++        except OSError:
++            pass
++        return cond, 1, (time.perf_counter() - t0) * 1000.0
++
++    images_pt = None
++    try:
++        if images:
++            images_pt = os.path.join(cache_dir, f".req_{cache_key}_{os.getpid()}_{threading.get_ident()}.pt")
++            torch.save([img.detach().cpu().contiguous() for img in images], images_pt)
++        payload = json.dumps({"cache_key": cache_key, "prompt": prompt, "images_pt": images_pt}).encode("utf-8")
++        req = urllib.request.Request(
++            f"{remote_url.rstrip('/')}/encode",
++            data=payload,
++            headers={"Content-Type": "application/json"},
++            method="POST",
++        )
++        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
++        with opener.open(req, timeout=300) as resp:
++            res = json.loads(resp.read().decode("utf-8"))
++        if not res.get("ok"):
++            raise RuntimeError(f"Remote TE encode failed: {res}")
++        cond = torch.load(res["cache_path"], map_location="cpu", weights_only=False)
++        hit_cache = 1 if res.get("hit") else 0
++        return cond, hit_cache, (time.perf_counter() - t0) * 1000.0
++    finally:
++        if images_pt and os.path.exists(images_pt):
++            try:
++                os.remove(images_pt)
++            except OSError:
++                pass
++
++
+ def _empty_av_latent(width, height, length, batch_size=1):
+     frame_count, latent_t, audio_t = temporal_shape(length)
+     video = torch.zeros([batch_size, 24, latent_t, height // 16, width // 16],
+@@ -122,7 +189,7 @@
+             display_name="MiniMax H3 Image to Video",
+             category="model/conditioning/minimax",
+             inputs=[
+-                io.Clip.Input("clip"),
++                io.Clip.Input("clip", optional=True),
+                 io.Vae.Input("vae"),
+                 io.String.Input("prompt", multiline=True, dynamic_prompts=True),
+                 io.Int.Input("width", default=1344, min=32, max=nodes.MAX_RESOLUTION, step=32),
+@@ -135,8 +202,8 @@
+         )
+ 
+     @classmethod
+-    def execute(cls, clip, vae, prompt, width, height, length,
+-                first_frame=None, last_frame=None) -> io.NodeOutput:
++    def execute(cls, vae, prompt, width, height, length,
++                clip=None, first_frame=None, last_frame=None) -> io.NodeOutput:
+         stage_start = time.perf_counter()
+         latent, frame_count = _empty_av_latent(width, height, length)
+ 
+@@ -161,18 +228,29 @@
+             time.perf_counter() - stage_start,
+         )
+ 
+-        comfy.multigpu.prepare_stage_devices(clip, stage_name="MiniMax H3 Qwen conditioning")
+-        qwen_start = time.perf_counter()
+-        tokenize_start = time.perf_counter()
+-        tokens = clip.tokenize(prompt, images=images)
+-        tokenize_elapsed = time.perf_counter() - tokenize_start
+-        cond = clip.encode_from_tokens_scheduled(tokens)
+-        logging.info(
+-            "MiniMax H3 FL2VA: Qwen conditioning completed in %.2fs (tokenize %.2fs)",
+-            time.perf_counter() - qwen_start,
+-            tokenize_elapsed,
+-        )
+-        comfy.multigpu.offload_components(clip, stage_name="MiniMax H3 Qwen conditioning")
++        import os as _os
++        remote_te_url = _os.environ.get("H3_REMOTE_TE_URL", "").strip()
++        if remote_te_url:
++            cache_dir = _os.environ.get("H3_TE_CACHE_DIR", "/tmp/h3_te_cache").strip() or "/tmp/h3_te_cache"
++            cache_key = compute_h3_te_cache_key(prompt, images)
++            cond, hit_cache, rpc_ms = _remote_te_encode(remote_te_url, cache_dir, cache_key, prompt, images)
++            print(f"[H3_REMOTE_TE] hit_cache={hit_cache} rpc_ms={rpc_ms:.2f}", flush=True)
++            logging.info("[H3_REMOTE_TE] hit_cache=%d rpc_ms=%.2f", hit_cache, rpc_ms)
++        else:
++            if clip is None:
++                raise ValueError("clip input is required when H3_REMOTE_TE_URL is not set")
++            comfy.multigpu.prepare_stage_devices(clip, stage_name="MiniMax H3 Qwen conditioning")
++            qwen_start = time.perf_counter()
++            tokenize_start = time.perf_counter()
++            tokens = clip.tokenize(prompt, images=images)
++            tokenize_elapsed = time.perf_counter() - tokenize_start
++            cond = clip.encode_from_tokens_scheduled(tokens)
++            logging.info(
++                "MiniMax H3 FL2VA: Qwen conditioning completed in %.2fs (tokenize %.2fs)",
++                time.perf_counter() - qwen_start,
++                tokenize_elapsed,
++            )
++            comfy.multigpu.offload_components(clip, stage_name="MiniMax H3 Qwen conditioning")
+ 
+         if keyframes:
+             cond = node_helpers.conditioning_set_values(cond, {
+@@ -349,8 +427,13 @@
+             latent = latent.unbind()[0]
+         config = model.model_options.get("multi_npu_parallel_config")
+         if config is None:
+-            raise RuntimeError("Parallel VAE decode requires MultiNPUParallelConfig")
+-        devices = list(config["devices"])
++            import os as _os
++            if _os.environ.get("H3_REMOTE_TE_URL", "").strip():
++                devices = [vae.device]
++            else:
++                raise RuntimeError("Parallel VAE decode requires MultiNPUParallelConfig")
++        else:
++            devices = list(config["devices"])
+         if len(devices) == 1 or latent.shape[2] <= 1:
+             import os as _os
+             if _os.environ.get("H3_KEEP_MODEL", "1") != "0":

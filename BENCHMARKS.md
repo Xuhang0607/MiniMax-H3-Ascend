@@ -1,7 +1,7 @@
 # MiniMax-H3 on 8× Ascend 910B4 (CANN 8.5.0) — Complete Benchmark Tables (`Before` vs. `After`)
 
 > **Workload Preconditions**: `8× Ascend 910B4 (32 GiB HBM/card)` · `864×480` · `107 frames @ 24 fps (4.458 s)` · `4-step Turbo LoRA` · **`T_cond = 0` (same prompt & first/last frames cached across varying seeds)** · **includes H.264/AAC MP4 encode & disk write** · DP8 with 12 NUMA-pinned CPU cores/card.  
-> **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the **Production Standard-Prompt Benchmark** (`Before` vs. `After`: `1,101.52 clips/h`), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`Before` vs. `After`: `430.73 → 1,093.73 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
+> **Ledger Separation Policy**: To prevent cross-prompt mixing, **Section 1** reports the **Production Benchmarks** (**Mode 1: DP8 Same-Prompt + `1A` Async Queue** and **Mode 2: `1B` Heterogeneous `1 TE + 7 DiT` Full-Random Multi-Prompt**), and **Sections 2–6** report the complete same-session **Public `AV-SYNC-PROBE` Showcase** (`Before` vs. `After`: `430.73 → 1,093.73 clips/h`, 96 clips = 48 Before + 48 After, including playable videos, 4× crop frames, `ffprobe`, `qgate`, A/V sync, and 8/8 cross-card MD5s).
 
 ![Before vs. After Visual Comparison (4x Nearest-Neighbor Crop)](frames/compare_before_after.png)
 
@@ -10,7 +10,9 @@
 ## 1. Production Benchmark — Standard Prompt (`Before` vs. `After`)
 
 - **Prompt SHA-1 Prefix**: `7822b44d2217` · **Sample Structure**: `8 cards × 6 rounds = 48 clips` (1 warmup round + 5 hot measurement rounds = 40 hot clips).
-- **Patch 15 (`H3_DIT_FUSED_QKV_ROPE=1`) Same-Session A/B Verification (`P14 → +P15`)**: Enabling the custom Ascend C `b2_qkv_norm_rope` kernel (`100.00000% 0-ULP` over `107.57M` elements, `0 diff`) lifted post-40 hot throughput from `1,084.48 → 1,101.52 clips/h` (`+1.57%`, `5/5` round wins), formula steady-state from `1,120.10 → 1,153.12 clips/h` (`+2.95%`), and cut `T_denoise` from `20.8830 → 20.1076 s` (`-3.71%`) with **`9,600/9,600` hits / `0` fallbacks** and **`48/48` bit-identical H.264 raw stream & WAV PCM MD5s**.
+- **Dual-Mode Production Summary**:
+  - **Mode 1 (`After` DP8 Sync Rounds + `1A` Async Queue, `T_cond=0`)**: Sync rounds post-40 **`1,118.34 clips/h`** (`2.567×` vs. Before `435.6/h`; all-48 **`901.12 clips/h`**, formula **`1,178.28 clips/h`**, `med_Total = 24.4425 s`, `T_denoise = 19.5832 s`, `0/120` slow steps, `48/48` bit-identical MD5s vs. P15); `1A` continuous async queue (160 hot clips) full-load steady-state window (`152` clips / `471.535 s`) **`1,160.46 clips/h`** (`2.664×` vs. Before `435.6/h`, `0/480` slow steps, `160/160 ffprobe PASS`, `122,640` kernel calls with `0` fallbacks).
+  - **Mode 2 (`1B` Heterogeneous `1 TE + 7 DiT` + `Lookahead=4`, 100% Random Multi-Prompt)**: Same-set 24 distinct prompts **`321.53 → 777.13 clips/h` (`2.417×`)**, `24/24` bit-identical H.264 & WAV PCM MD5s, `med_Total` `75.05 → 25.49 s` (`-66.0%`), `T_cond` `46.19 → 0.47 s` (`-99.0%`), `P99` `129.18 → 39.48 s` (`-69.4%`), Host RAM peak `759.09 → 92.10 GiB` (`-87.9%`), `0` hot DiT offloads, `0 OOM`. 80 fresh uncached distinct prompts sustained stress **`881.16 clips/h`** (`326.84 s`, `2.740×` vs. 24-clip DP8 `321.53/h`; `74`-clip steady window `880.09 clips/h`), `73/73 (100%)` Lookahead hit rate from wave 2 (`91.2%` overall), `med_Total = 25.52 s` (`mean = 28.6 s` due to first-time CANN shape caching on dynamic `S`), `80/80 ffprobe PASS`, `0` hot DiT offloads, `0 OOM`.
 
 ### 1.1 Four-Caliber Throughput & Single-Item Breakdown
 

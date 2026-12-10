@@ -1050,5 +1050,73 @@
         "8card_identical": true
       }
     }
+  },
+  "dual_mode_production_final": {
+    "mode1_dp8_same_prompt_and_1a": {
+      "sync_rounds_p16": {
+        "warm0_wall_s": 63.0,
+        "post40_hot_wall_s": 128.762,
+        "post40_hot_throughput_clips_per_h": 1118.34,
+        "all48_wall_s": 191.762,
+        "all48_throughput_clips_per_h": 901.12,
+        "formula_steady_clips_per_h": 1178.28,
+        "med_total_s": 24.4425,
+        "t_denoise_s": 19.5832,
+        "med_s24_s": 4.8457,
+        "slow_steps_s24": "0/120",
+        "peak_hbm_device_max_mib": 30362,
+        "bit_identical_md5_vs_p15": "48/48"
+      },
+      "async_1a_160_hot": {
+        "steady_window_clips": 152,
+        "steady_window_wall_s": 471.535,
+        "steady_window_throughput_clips_per_h": 1160.46,
+        "speedup_vs_before_435p6": 2.664,
+        "all160_wall_s": 515.896,
+        "all160_throughput_clips_per_h": 1116.5,
+        "med_total_s": 24.4672,
+        "slow_steps_s24": "0/480",
+        "oom_count": 0,
+        "ffprobe_pass": "160/160",
+        "combined_kernel_calls": 122640,
+        "kernel_fallbacks": 0
+      }
+    },
+    "mode2_1b_hetero_1te_7dit_multi_prompt": {
+      "same_set_24_distinct_prompts": {
+        "dp8_throughput_clips_per_h": 321.53,
+        "hetero_1b_throughput_clips_per_h": 777.13,
+        "speedup_x": 2.417,
+        "bit_identical_h264_wav_md5": "24/24",
+        "ffprobe_pass": "24/24",
+        "med_total_before_s": 75.05,
+        "med_total_after_s": 25.49,
+        "t_cond_before_s": 46.19,
+        "t_cond_after_s": 0.47,
+        "p99_before_s": 129.18,
+        "p99_after_s": 39.48,
+        "host_ram_peak_before_gib": 759.09,
+        "host_ram_peak_after_gib": 92.1,
+        "hot_dit_offloads": 0,
+        "oom_count": 0
+      },
+      "fresh_uncached_80_distinct_prompts": {
+        "wall_s": 326.84,
+        "throughput_clips_per_h": 881.16,
+        "speedup_vs_24_dp8": 2.74,
+        "steady_window_clips": 74,
+        "steady_window_wall_s": 302.7,
+        "steady_window_throughput_clips_per_h": 880.09,
+        "lookahead_hit_wave2_plus": "73/73 (100%)",
+        "lookahead_hit_total": "73/80 (91.2%)",
+        "med_total_s": 25.52,
+        "mean_total_s": 28.6,
+        "mean_vs_med_note": "Dynamic S first-time CANN shape caching elevates tail mean",
+        "ffprobe_pass": "80/80",
+        "hot_dit_offloads": 0,
+        "oom_count": 0,
+        "te_npu6_peak_hbm_mib": 27425.35
+      }
+    }
   }
 }
